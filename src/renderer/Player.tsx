@@ -287,6 +287,8 @@ function PlayerMedia({
   const [quality, setQuality] = useState<Quality>(sessionPreferences.quality ?? state.settings.quality)
   const [speed, setSpeed] = useState<Speed>(activeSpeed.current)
   const [volume, setVolumeState] = useState(state.settings.volume)
+  // Fullscreen swipe brightness, 0..1 mapped to filter 0.2..1.5 (default 1.0).
+  const [brightness, setBrightness] = useState((1 - 0.2) / 1.3)
   const [muted, setMuted] = useState(state.settings.muted)
   const [request, setRequest] = useState<{
     revision: number
@@ -1441,6 +1443,8 @@ function PlayerMedia({
   const gestures = usePlayerGestures({
     video, idle: hideControls, enabled: activeGestures && ready && !casting && !danmuOpen && !panelOpen && !error,
     onToggle: play, onSeek: seekTo, onReveal: wake, onHide: hide,
+    vertical: activeFullscreenGestures, volume, brightness,
+    onVolume: value => setVolume(value), onBrightness: setBrightness,
   })
   useEffect(() => {
     if (!mobileFullscreen) return
@@ -1470,7 +1474,7 @@ function PlayerMedia({
       else hide()
     }
   }
-  const position = gestures.preview?.position ?? dragPosition ?? time.position
+  const position = (gestures.preview && 'position' in gestures.preview ? gestures.preview.position : undefined) ?? dragPosition ?? time.position
 
   const ratio = (event: React.MouseEvent<HTMLElement>) => {
     return clamp(playerPointerRatio(event.currentTarget, event.clientX, event.clientY))
@@ -1587,6 +1591,7 @@ function PlayerMedia({
     data-choosing-episode={dataAttr(mobile && panelOpen)} data-gesturing={dataAttr(mobile && (gestures.boosting || gestures.preview || dragPosition !== null))}
     onPointerDown={mobile ? undefined : wake} onFocus={wake} onKeyDown={wake}>
     <video className="player__video" ref={video} playsInline preload="auto" crossOrigin="anonymous" poster={embedded ? undefined : (item.backdrop ?? undefined)}
+      style={brightness === (1 - 0.2) / 1.3 ? undefined : { filter: `brightness(${0.2 + brightness * 1.3})` }}
       onPointerDownCapture={() => { inlinePress.current = mini }}
       {...(activeGestures ? gestures.handlers : {})} onContextMenu={mobile ? event => event.preventDefault() : undefined}
       onClick={onVideoClick} onDoubleClick={mobile ? undefined : toggleFullscreen} />
@@ -1622,7 +1627,10 @@ function PlayerMedia({
       {error ? <PlaybackError error={error} retry={() => retry()} lines={lines} onChangeLine={changeLine} portalContainer={appHost} /> : null}
     </div>}
     {gestures.boosting || gestures.preview ? <div className="player__gesture" data-speed={dataAttr(gestures.boosting && !gestures.preview)} role="status">
-      {gestures.preview ? <>
+      {gestures.preview && 'adjust' in gestures.preview ? <>
+        <Icon name={gestures.preview.adjust === 'volume' ? 'volume' : 'eye'} />
+        <span>{gestures.preview.adjust === 'volume' ? '音量' : '亮度'} {Math.round(gestures.preview.value * 100)}%</span>
+      </> : gestures.preview ? <>
         <Icon name={gestures.preview.delta < 0 ? 'rewind' : 'forward'} />
         <time>{clock(position)}</time>
         <span>{gestures.preview.delta > 0 ? '+' : ''}{fmt(t.player.seconds, { n: gestures.preview.delta })}</span>

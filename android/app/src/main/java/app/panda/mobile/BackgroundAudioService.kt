@@ -59,8 +59,11 @@ class BackgroundAudioService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PLAY -> control?.invoke("play")
-            ACTION_PAUSE -> control?.invoke("pause")
+            // Optimistically flip local state before forwarding to JS: if the
+            // hidden page is frozen and the JS report never comes back, the
+            // notification toggle must still switch so the user can retry.
+            ACTION_PLAY -> { playing = true; control?.invoke("play") }
+            ACTION_PAUSE -> { playing = false; control?.invoke("pause") }
             ACTION_STOP -> {
                 control?.invoke("stop")
                 stopSelf()

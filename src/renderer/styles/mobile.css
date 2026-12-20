@@ -3301,7 +3301,9 @@
   }
 
   .app[data-mobile] .player:not([data-mini]) .player__video {
-    touch-action: pan-y;
+    /* Fullscreen gestures (seek + vertical brightness/volume) need every
+       pointermove; pan-y lets the browser claim vertical pans. */
+    touch-action: none;
   }
 
   .app[data-mobile] .player[data-mini] .player__video {

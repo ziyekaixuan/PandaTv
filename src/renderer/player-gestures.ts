@@ -21,6 +21,8 @@ type Contact = {
   hold?: ReturnType<typeof setTimeout>
   restoreRate?: number
   target?: number
+  adjust?: 'volume' | 'brightness'
+  startValue?: number
 }
 
 type Options = {
@@ -31,13 +33,19 @@ type Options = {
   onHide(): void
   onToggle(): void
   onSeek(position: number): void
+  /** Fullscreen only: left-half vertical swipe = brightness, right = volume. */
+  vertical?: boolean
+  volume?: number
+  brightness?: number
+  onVolume?(value: number): void
+  onBrightness?(value: number): void
 }
 
-export function usePlayerGestures({ video, enabled, idle, onReveal, onHide, onToggle, onSeek }: Options) {
+export function usePlayerGestures({ video, enabled, idle, onReveal, onHide, onToggle, onSeek, vertical, volume, brightness, onVolume, onBrightness }: Options) {
   const contact = useRef<Contact>(undefined)
   const lastTap = useRef<{ time: number; x: number; y: number; timer?: ReturnType<typeof setTimeout> }>(undefined)
   const [boostPhase, setBoostPhase] = useState<'idle' | 'hint' | 'sustained'>('idle')
-  const [preview, setPreview] = useState<{ position: number; delta: number }>()
+  const [preview, setPreview] = useState<{ position: number; delta: number } | { adjust: 'volume' | 'brightness'; value: number }>()
 
   const clearTap = () => {
     clearTimeout(lastTap.current?.timer)
@@ -54,7 +62,7 @@ export function usePlayerGestures({ video, enabled, idle, onReveal, onHide, onTo
       current.element.playbackRate = current.restoreRate
       setBoostPhase('idle')
     }
-    if (current.target !== undefined) setPreview(undefined)
+    if (current.target !== undefined || current.adjust !== undefined) setPreview(undefined)
   }
 
   useEffect(() => {
@@ -118,9 +126,33 @@ export function usePlayerGestures({ video, enabled, idle, onReveal, onHide, onTo
     if (current.restoreRate !== undefined) return
     const dx = current.rotated ? y - current.y : x - current.x
     const dy = current.rotated ? current.x - x : y - current.y
+    if (current.adjust !== undefined) {
+      const height = current.rotated ? bounds.width : bounds.height
+      const value = Math.max(0, Math.min(1, (current.startValue ?? 0) - dy / height))
+      if (current.adjust === 'volume') onVolume?.(value)
+      else onBrightness?.(value)
+      setPreview({ adjust: current.adjust, value })
+      return
+    }
     if (current.target === undefined) {
       if (Math.max(Math.abs(dx), Math.abs(dy)) < MOVE_THRESHOLD) return
-      if (Math.abs(dx) < Math.abs(dy) * 1.4 || !Number.isFinite(element.duration) || element.duration <= 0) return cancel()
+      if (Math.abs(dx) < Math.abs(dy) * 1.4 || !Number.isFinite(element.duration) || element.duration <= 0) {
+        // Vertical-dominant swipe: fullscreen brightness/volume adjust.
+        // (Fullscreen video needs touch-action:none or the browser claims
+        // the vertical pan and pointercancel kills this.)
+        if (vertical && Math.abs(dy) > Math.abs(dx)) {
+          clearTimeout(current.hold)
+          clearTap()
+          const startAlong = current.rotated ? current.y : current.x
+          const center = current.rotated
+            ? bounds.top + bounds.height / 2
+            : bounds.left + bounds.width / 2
+          current.adjust = startAlong < center ? 'brightness' : 'volume'
+          current.startValue = current.adjust === 'volume' ? (volume ?? 0) : (brightness ?? 0)
+          return
+        }
+        return cancel()
+      }
       clearTimeout(current.hold)
       clearTap()
     }
@@ -139,6 +171,7 @@ export function usePlayerGestures({ video, enabled, idle, onReveal, onHide, onTo
     const previous = lastTap.current
     cancel()
     if (!enabled || current.restoreRate !== undefined) return
+    if (current.adjust !== undefined) return
     if (current.target !== undefined) {
       if (current.target !== current.start) onSeek(current.target)
       return

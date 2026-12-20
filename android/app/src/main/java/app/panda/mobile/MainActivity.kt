@@ -10,6 +10,8 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
@@ -144,11 +146,13 @@ class MainActivity : Activity() {
         requestNotificationPermissionIfNeeded()
         webView.loadUrl("${server.origin}/index.html")
         BackgroundAudioService.control = { action ->
+            // Explicit play/pause/stop are idempotent; retry delivery in
+            // case evaluateJavascript is queued behind a frozen hidden page.
             runOnUiThread {
-                evaluateJavascript(
-                    "window.__pandaBackgroundAudioControl&&window.__pandaBackgroundAudioControl('$action')",
-                    null,
-                )
+                sendBackgroundAudioControl(action)
+                for (delayMs in longArrayOf(300, 1000)) {
+                    backgroundHandler.postDelayed({ sendBackgroundAudioControl(action) }, delayMs)
+                }
             }
         }
     }
@@ -159,6 +163,27 @@ class MainActivity : Activity() {
     // hidden-page pause while playback is desired. BackgroundAudioService
     // (foreground, mediaPlayback) keeps the process alive.
     private var backgroundPlaying: Boolean = false
+    private var backgroundTitle: String = "PandaTv"
+    private var backgroundCover: String = ""
+    private val backgroundHandler = Handler(Looper.getMainLooper())
+    private val backgroundResumeRetries = mutableListOf<Runnable>()
+    private var activityBackgrounded: Boolean = false
+    // Watchdog driven by the native handler (hidden-page JS timers can be
+    // throttled or frozen): while backgrounded with playback desired, keep
+    // re-asserting resume. JS only plays when desiredPlaying is still true,
+    // so explicit user/notification pause is never fought.
+    private val backgroundWatchdog: Runnable = object : Runnable {
+        override fun run() {
+            if (!activityBackgrounded || !backgroundPlaying || isFinishing || isDestroyed) return
+            try {
+                webView.onResume()
+            } catch (_: Exception) {
+                // WebView may be tearing down.
+            }
+            sendBackgroundAudioControl("resume")
+            backgroundHandler.postDelayed(this, 3000)
+        }
+    }
 
     override fun onPause() {
         super.onPause()
@@ -170,21 +195,58 @@ class MainActivity : Activity() {
         keepWebMediaAlive()
     }
 
+    private fun cancelBackgroundResumeRetries() {
+        for (retry in backgroundResumeRetries) backgroundHandler.removeCallbacks(retry)
+        backgroundResumeRetries.clear()
+        backgroundHandler.removeCallbacks(backgroundWatchdog)
+    }
+
     private fun keepWebMediaAlive() {
         if (!backgroundPlaying || !::webView.isInitialized || isFinishing || isDestroyed) return
+        // First-background race: the foreground service may not have finished
+        // starting when the user backgrounds right after pressing play, and
+        // Chromium's hidden-page pause can land before document.hidden
+        // flips. Re-assert the service now, tell JS it is backgrounding
+        // before that pause arrives, and retry from native timers (JS
+        // timers can be frozen in a hidden page; these cannot).
+        BackgroundAudioService.update(this, backgroundTitle, playing = true, cover = backgroundCover)
+        sendBackgroundAudioControl("background")
+        cancelBackgroundResumeRetries()
+        for (delayMs in longArrayOf(200, 600, 1500, 3000, 5000, 8000)) {
+            val retry = Runnable {
+                if (!backgroundPlaying || isFinishing || isDestroyed) return@Runnable
+                try {
+                    webView.onResume()
+                } catch (_: Exception) {
+                    // WebView may be tearing down; JS auto-resume is the fallback.
+                }
+                sendBackgroundAudioControl("resume")
+            }
+            backgroundResumeRetries.add(retry)
+            backgroundHandler.postDelayed(retry, delayMs)
+        }
         try {
             webView.onResume()
         } catch (_: Exception) {
             // WebView may be tearing down; JS auto-resume is the fallback.
         }
+        activityBackgrounded = true
+        backgroundHandler.removeCallbacks(backgroundWatchdog)
+        backgroundHandler.postDelayed(backgroundWatchdog, 3000)
+    }
+
+    private fun sendBackgroundAudioControl(action: String) {
         evaluateJavascript(
-            "window.__pandaBackgroundAudioControl&&window.__pandaBackgroundAudioControl('resume')",
+            "window.__pandaBackgroundAudioControl&&window.__pandaBackgroundAudioControl('$action')",
             null,
         )
     }
 
     override fun onResume() {
         super.onResume()
+        activityBackgrounded = false
+        cancelBackgroundResumeRetries()
+        sendBackgroundAudioControl("foreground")
         val pending = pendingInstallApk
         val updater = mobileUpdater
         if (pending != null && updater != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
@@ -225,6 +287,7 @@ class MainActivity : Activity() {
         cloudLoginDialog = null
         proxyServer?.stop()
         proxyServer = null
+        cancelBackgroundResumeRetries()
         BackgroundAudioService.control = null
         BackgroundAudioService.stop(this)
         mobileUpdater = null
@@ -464,16 +527,19 @@ class MainActivity : Activity() {
         when (action.payload.get("state")?.asString) {
             "playing", "paused" -> {
                 backgroundPlaying = action.payload.get("state")?.asString == "playing"
-                val title = action.payload.get("title")?.asString?.takeIf { it.isNotBlank() } ?: "PandaTv"
+                if (!backgroundPlaying) cancelBackgroundResumeRetries()
+                backgroundTitle = action.payload.get("title")?.asString?.takeIf { it.isNotBlank() } ?: "PandaTv"
+                backgroundCover = action.payload.get("cover")?.asString.orEmpty()
                 BackgroundAudioService.update(
                     this,
-                    title,
+                    backgroundTitle,
                     playing = backgroundPlaying,
-                    cover = action.payload.get("cover")?.asString.orEmpty(),
+                    cover = backgroundCover,
                 )
             }
             "stopped" -> {
                 backgroundPlaying = false
+                cancelBackgroundResumeRetries()
                 BackgroundAudioService.stop(this)
             }
         }

@@ -13,6 +13,17 @@ let lastReport = ''
  */
 let desiredPlaying = false
 let resumeTimers: number[] = []
+/**
+ * Set when the native shell reports the activity backgrounding (or the page
+ * really hides), cleared on foreground. First-background failure mode: the
+ * Chromium pause can land before document.hidden flips, so checking only
+ * pageHidden() misclassifies it as a user pause and clears desiredPlaying.
+ * While this flag is set the user cannot reach the player UI, so any pause
+ * with desiredPlaying still true is a system suspension (notification
+ * pause clears desiredPlaying first).
+ */
+let backgrounded = false
+let lastForceReport = 0
 
 // Capture the real visibility getters before spoofing them below.
 const realHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden')?.get
@@ -74,7 +85,7 @@ function clearResumeTimers() {
 /** Chromium pauses media when the page hides; push play() back a few times. */
 function scheduleResume() {
   clearResumeTimers()
-  for (const delay of [50, 300, 1000, 2500]) {
+  for (const delay of [50, 300, 1000, 2500, 5000, 8000]) {
     resumeTimers.push(window.setTimeout(() => {
       const video = currentVideo
       if (!desiredPlaying || !video || video.ended) return
@@ -120,6 +131,11 @@ export function installBackgroundAudio() {
     // Non-configurable in some WebViews; auto-resume below still applies.
   }
   window.addEventListener('visibilitychange', event => {
+    if (pageHidden()) {
+      backgrounded = true
+    } else {
+      backgrounded = false
+    }
     if (!desiredPlaying) return
     event.stopPropagation()
     if (pageHidden()) scheduleResume()
@@ -156,7 +172,7 @@ export function installBackgroundAudio() {
       report('stopped')
       return
     }
-    if (desiredPlaying && pageHidden()) {
+    if (desiredPlaying && (pageHidden() || backgrounded)) {
       // Hidden-page suspension, not user intent: keep the notification in
       // playing state and push playback back.
       scheduleResume()
@@ -180,7 +196,10 @@ export function installBackgroundAudio() {
   }, true)
 
   function control(action: string) {
-    const video = currentVideo ?? document.querySelector('video')
+    if (action === 'background') backgrounded = true
+    if (action === 'foreground') backgrounded = false
+    const video = (currentVideo && document.contains(currentVideo) ? currentVideo : null)
+      ?? document.querySelector('video')
     if (!video) return
     if (action === 'play') {
       desiredPlaying = true
@@ -195,12 +214,40 @@ export function installBackgroundAudio() {
       clearResumeTimers()
       video.pause()
       report('stopped')
+    } else if (action === 'background') {
+      // Native shell is backgrounding: mark it before Chromium's pause
+      // lands (it can precede document.hidden flipping) and pre-arm the
+      // auto-resume timers.
+      backgrounded = true
+      if (desiredPlaying && !video.ended) scheduleResume()
+    } else if (action === 'foreground') {
+      backgrounded = false
+      clearResumeTimers()
     } else if (action === 'resume') {
       // Native shell saw the activity pause/stop; re-assert playback if
       // it is supposed to be running.
+      backgrounded = true
       if (desiredPlaying && video.paused && !video.ended) scheduleResume()
+      // Periodically re-sync native state (service may have restarted and
+      // missed the original report; report() dedupe would block it).
+      if (desiredPlaying && Date.now() - lastForceReport > 15000) {
+        lastForceReport = Date.now()
+        lastReport = ''
+        report('playing')
+      }
     }
   }
+
+  // Watchdog: while playback is desired and the page is backgrounded, keep
+  // re-asserting play() if the video is paused. Hidden-page timers can be
+  // throttled/frozen, so the native shell drives the same check on its own
+  // handler; whichever runs, explicit pause/stop clears desiredPlaying and
+  // the watchdog stands down.
+  window.setInterval(() => {
+    const video = currentVideo
+    if (!desiredPlaying || !backgrounded || !video || video.ended) return
+    if (video.paused) void video.play().catch(() => {})
+  }, 2000)
 
   const host = window as unknown as Record<string, unknown>
   host.__pandaBackgroundAudioControl = control
