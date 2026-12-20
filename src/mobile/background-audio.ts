@@ -238,6 +238,12 @@ export function installBackgroundAudio() {
       desiredPlaying = true
       currentVideo = video
       void video.play().catch(() => {})
+      // If the first play() lands while the renderer is still waking
+      // from a background pause, retry on the resume schedule instead
+      // of depending on the user returning to the app. desiredPlaying
+      // is true here by explicit command; a later explicit pause
+      // clears it and the retries stand down.
+      scheduleResume()
     } else if (action === 'pause') {
       desiredPlaying = false
       clearResumeTimers()

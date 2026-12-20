@@ -149,6 +149,22 @@ class MainActivity : Activity() {
             // Explicit play/pause/stop are idempotent; retry delivery in
             // case evaluateJavascript is queued behind a frozen hidden page.
             runOnUiThread {
+                if (action == "play" && ::webView.isInitialized) {
+                    // Wake the renderer before play() is sent into the
+                    // page: re-arm the visibility shield and replay
+                    // VISIBLE/SCREEN_STATE_ON, or a suspended hidden
+                    // page silently swallows the command (v1.2.20 bug:
+                    // notification pause worked, play did nothing).
+                    backgroundSessionActive = true
+                    cancelShieldRelease()
+                    webView.keepMediaAlive = true
+                    webView.reassertMediaAlive()
+                    try {
+                        webView.onResume()
+                    } catch (_: Exception) {
+                        // WebView may be tearing down.
+                    }
+                }
                 sendBackgroundAudioControl(action)
                 for (delayMs in longArrayOf(300, 1000)) {
                     backgroundHandler.postDelayed({ sendBackgroundAudioControl(action) }, delayMs)
@@ -163,6 +179,14 @@ class MainActivity : Activity() {
     // hidden-page pause while playback is desired. BackgroundAudioService
     // (foreground, mediaPlayback) keeps the process alive.
     private var backgroundPlaying: Boolean = false
+    // A background-audio session exists from the first playing/paused
+    // report until stopped (ended, emptied, exit player, notification
+    // stop). The visibility shield follows the session, not the playing
+    // flag: releasing it on notification pause replayed window GONE,
+    // suspended the renderer, and the next notification play() never
+    // ran. Shield armed != auto-play: desiredPlaying in JS is still
+    // cleared by explicit pause, so watchdogs never fight the user.
+    private var backgroundSessionActive: Boolean = false
     private var backgroundTitle: String = "PandaTv"
     private var backgroundCover: String = ""
     private val backgroundHandler = Handler(Looper.getMainLooper())
@@ -182,6 +206,32 @@ class MainActivity : Activity() {
             }
             sendBackgroundAudioControl("resume")
             backgroundHandler.postDelayed(this, 3000)
+        }
+    }
+
+    // Battery trade-off: keeping the shield armed while background-paused
+    // keeps the renderer (and its timers) awake. That is the price of a
+    // working notification play button, but not forever: after 10 minutes
+    // paused in background, release the shield and let Chromium suspend.
+    // The session/notification stay; a later notification play re-arms
+    // and replays VISIBLE before sending play() (see control handler),
+    // and returning to the app always restores normal behavior.
+    private val shieldRelease: Runnable = Runnable {
+        if (activityBackgrounded && backgroundSessionActive && !backgroundPlaying
+            && ::webView.isInitialized
+        ) {
+            webView.keepMediaAlive = false
+        }
+    }
+
+    private fun cancelShieldRelease() {
+        backgroundHandler.removeCallbacks(shieldRelease)
+    }
+
+    private fun scheduleShieldReleaseIfPausedInBackground() {
+        cancelShieldRelease()
+        if (activityBackgrounded && backgroundSessionActive && !backgroundPlaying) {
+            backgroundHandler.postDelayed(shieldRelease, 10 * 60 * 1000L)
         }
     }
 
@@ -217,8 +267,12 @@ class MainActivity : Activity() {
         // timers can be frozen in a hidden page; these cannot).
         if (backgroundPlaying) {
             BackgroundAudioService.update(this, backgroundTitle, playing = true, cover = backgroundCover)
+        }
+        if (backgroundSessionActive) {
             // Arm the visibility shield now, in onPause/onStop, before the
-            // framework propagates window GONE to the WebView.
+            // framework propagates window GONE to the WebView. Session-
+            // level, not playing-level: backgrounding while paused must
+            // keep the renderer reachable for notification play.
             webView.keepMediaAlive = true
         }
         sendBackgroundAudioControl("background")
@@ -242,6 +296,7 @@ class MainActivity : Activity() {
             // WebView may be tearing down; JS auto-resume is the fallback.
         }
         activityBackgrounded = true
+        scheduleShieldReleaseIfPausedInBackground()
         backgroundHandler.removeCallbacks(backgroundWatchdog)
         backgroundHandler.postDelayed(backgroundWatchdog, 3000)
     }
@@ -257,6 +312,14 @@ class MainActivity : Activity() {
         super.onResume()
         activityBackgrounded = false
         cancelBackgroundResumeRetries()
+        cancelShieldRelease()
+        // Back in foreground with nothing playing: the shield has no job
+        // (window is really visible); release it so a later backgrounding
+        // without a session suspends normally. keepWebMediaAlive re-arms
+        // it if a paused session backgrounds again.
+        if (!backgroundPlaying && ::webView.isInitialized) {
+            webView.keepMediaAlive = false
+        }
         sendBackgroundAudioControl("foreground")
         val pending = pendingInstallApk
         val updater = mobileUpdater
@@ -538,11 +601,20 @@ class MainActivity : Activity() {
         when (action.payload.get("state")?.asString) {
             "playing", "paused" -> {
                 backgroundPlaying = action.payload.get("state")?.asString == "playing"
-                // Drive the window-visibility shield: while playback is
-                // desired, Chromium must never see the window hide (see
-                // BackgroundWebView); pause releases it immediately.
-                if (::webView.isInitialized) webView.keepMediaAlive = backgroundPlaying
-                if (!backgroundPlaying) cancelBackgroundResumeRetries()
+                backgroundSessionActive = true
+                // Drive the window-visibility shield from the session, not
+                // the playing flag: pause keeps it armed so the renderer
+                // stays reachable for notification play (releasing here
+                // was the v1.2.20 notification-play bug). Only stopped
+                // releases immediately; background-paused releases after
+                // a 10-minute grace (see shieldRelease).
+                if (::webView.isInitialized) webView.keepMediaAlive = true
+                if (backgroundPlaying) {
+                    cancelShieldRelease()
+                } else {
+                    cancelBackgroundResumeRetries()
+                    scheduleShieldReleaseIfPausedInBackground()
+                }
                 backgroundTitle = action.payload.get("title")?.asString?.takeIf { it.isNotBlank() } ?: "PandaTv"
                 backgroundCover = action.payload.get("cover")?.asString.orEmpty()
                 runCatching {
@@ -556,7 +628,9 @@ class MainActivity : Activity() {
             }
             "stopped" -> {
                 backgroundPlaying = false
+                backgroundSessionActive = false
                 if (::webView.isInitialized) webView.keepMediaAlive = false
+                cancelShieldRelease()
                 cancelBackgroundResumeRetries()
                 BackgroundAudioService.stop(this)
             }
