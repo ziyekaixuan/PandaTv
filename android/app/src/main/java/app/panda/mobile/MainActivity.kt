@@ -56,6 +56,7 @@ class MainActivity : Activity() {
     private var exitToast: Toast? = null
     private var cloudLoginDialog: CloudDriveLoginDialog? = null
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var notificationPermissionRequested: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -139,7 +140,20 @@ class MainActivity : Activity() {
         }
 
         webView.loadUrl("${server.origin}/index.html")
+        BackgroundAudioService.control = { action ->
+            runOnUiThread {
+                evaluateJavascript(
+                    "window.__pandaBackgroundAudioControl&&window.__pandaBackgroundAudioControl('$action')",
+                    null,
+                )
+            }
+        }
     }
+
+    // Deliberately no onPause()/webView.onPause(): background audio playback
+    // must keep the web player's media and timers running when the app is
+    // backgrounded or the screen turns off. BackgroundAudioService keeps the
+    // process alive and provides notification controls.
 
     override fun onResume() {
         super.onResume()
@@ -183,6 +197,8 @@ class MainActivity : Activity() {
         cloudLoginDialog = null
         proxyServer?.stop()
         proxyServer = null
+        BackgroundAudioService.control = null
+        BackgroundAudioService.stop(this)
         mobileUpdater = null
         if (::webView.isInitialized) {
             webView.destroy()
@@ -412,6 +428,37 @@ class MainActivity : Activity() {
                     openExternalUrl(url)
                 }
             }
+            "background-audio" -> handleBackgroundAudio(action)
+        }
+    }
+
+    private fun handleBackgroundAudio(action: NativeAction) {
+        when (action.payload.get("state")?.asString) {
+            "playing", "paused" -> {
+                requestNotificationPermissionIfNeeded()
+                val title = action.payload.get("title")?.asString?.takeIf { it.isNotBlank() } ?: "PandaTv"
+                BackgroundAudioService.update(
+                    this,
+                    title,
+                    playing = action.payload.get("state")?.asString == "playing",
+                )
+            }
+            "stopped" -> BackgroundAudioService.stop(this)
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || notificationPermissionRequested) return
+        notificationPermissionRequested = true
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            // Denied permission only hides the notification; background
+            // playback still runs via the foreground service.
+            requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                NOTIFICATION_PERMISSION_REQUEST,
+            )
         }
     }
 
@@ -540,5 +587,6 @@ class MainActivity : Activity() {
     companion object {
         private const val BACK_EXIT_WINDOW_MS = 2000L
         private const val FILE_CHOOSER_REQUEST = 4107
+        private const val NOTIFICATION_PERMISSION_REQUEST = 4109
     }
 }

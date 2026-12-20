@@ -329,7 +329,7 @@ class MobileUpdater(
 
         private val APK_NAME_REGEX = Regex("^Panda-Android-(\\d{1,6}\\.\\d{1,6}\\.\\d{1,6})\\.apk$")
         private val ASSET_URL_REGEX = Regex(
-            "^https://github\\.com/7788dev/PandaTv/releases/download/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/Panda-Android-\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}\\.apk$",
+            "^https://github\\.com/ziyekaixuan/PandaTv/releases/download/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/Panda-Android-\\d{1,6}\\.\\d{1,6}\\.\\d{1,6}\\.apk$",
         )
         private val SHA256_REGEX = Regex("^[0-9a-f]{64}$")
 

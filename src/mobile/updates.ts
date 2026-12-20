@@ -2,9 +2,9 @@ import { extra } from '../copy.extra'
 import type { AppNotice, MobilePlatform, UpdateDownloadProgress, UpdateResult } from '../shared/api'
 import { getNativeConfigSync, nativeAction, proxyFetch, type NativeHostConfig, type ProxyFetchOptions, type ProxyFetchResult } from './native-bridge'
 
-export const RELEASES_PAGE = 'https://github.com/7788dev/PandaTv/releases/latest'
-const REPOSITORY = 'https://github.com/7788dev/PandaTv'
-const RELEASES_API = 'https://api.github.com/repos/7788dev/PandaTv/releases'
+export const RELEASES_PAGE = 'https://github.com/ziyekaixuan/PandaTv/releases/latest'
+const REPOSITORY = 'https://github.com/ziyekaixuan/PandaTv'
+const RELEASES_API = 'https://api.github.com/repos/ziyekaixuan/PandaTv/releases'
 const RELEASES_API_ORIGIN = 'https://api.github.com'
 const PAGE_SIZE = 30
 const MAX_PAGES = 5
