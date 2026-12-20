@@ -10,12 +10,21 @@ function currentTitle(): string {
   return heading || document.title.trim() || 'PandaTv'
 }
 
+function currentCover(): string {
+  // video poster is item.backdrop; fall back to ambient/error artwork imgs.
+  const poster = currentVideo?.poster?.trim()
+  if (poster) return poster
+  const img = document.querySelector<HTMLImageElement>('.mobile-watch__ambient, .player__error-art')
+  return img?.src?.trim() || ''
+}
+
 function report(state: PlaybackState) {
   const title = state === 'stopped' ? '' : currentTitle()
-  const key = `${state}\n${title}`
+  const cover = state === 'stopped' ? '' : currentCover()
+  const key = `${state}\n${title}\n${cover}`
   if (key === lastReport) return
   lastReport = key
-  void nativeAction('background-audio', { state, title })
+  void nativeAction('background-audio', { state, title, cover })
 }
 
 function isVideo(target: EventTarget | null): target is HTMLVideoElement {

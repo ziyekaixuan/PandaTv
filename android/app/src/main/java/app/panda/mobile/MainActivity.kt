@@ -139,6 +139,9 @@ class MainActivity : Activity() {
             )
         }
 
+        // Ask once at startup; asking mid-playback pops a system dialog over
+        // the player. Denied permission only hides the media notification.
+        requestNotificationPermissionIfNeeded()
         webView.loadUrl("${server.origin}/index.html")
         BackgroundAudioService.control = { action ->
             runOnUiThread {
@@ -435,12 +438,12 @@ class MainActivity : Activity() {
     private fun handleBackgroundAudio(action: NativeAction) {
         when (action.payload.get("state")?.asString) {
             "playing", "paused" -> {
-                requestNotificationPermissionIfNeeded()
                 val title = action.payload.get("title")?.asString?.takeIf { it.isNotBlank() } ?: "PandaTv"
                 BackgroundAudioService.update(
                     this,
                     title,
                     playing = action.payload.get("state")?.asString == "playing",
+                    cover = action.payload.get("cover")?.asString.orEmpty(),
                 )
             }
             "stopped" -> BackgroundAudioService.stop(this)

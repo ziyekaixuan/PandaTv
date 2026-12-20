@@ -8,36 +8,36 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Foreground media service that keeps WebView audio playing while the app is
  * backgrounded or the screen is off, and exposes notification / media-session
  * controls that call back into the web player.
+ *
+ * Deliberately no audio-focus request here: Chromium already holds audio
+ * focus for the web media element, and a second AUDIOFOCUS_GAIN request from
+ * this service steals it, making the WebView pause playback immediately.
+ * Focus loss (calls, other apps) is handled by Chromium itself.
  */
 class BackgroundAudioService : Service() {
     private var mediaSession: MediaSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var audioFocusRequest: AudioFocusRequest? = null
     private var title: String = "PandaTv"
     private var playing: Boolean = false
-
-    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        when (change) {
-            AudioManager.AUDIOFOCUS_LOSS,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> control?.invoke("pause")
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> Unit
-            AudioManager.AUDIOFOCUS_GAIN -> Unit
-        }
-    }
+    private var coverUrl: String = ""
+    private var coverBitmap: Bitmap? = null
+    private var coverLoadingUrl: String = ""
+    private var destroyed: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -69,6 +69,12 @@ class BackgroundAudioService : Service() {
             else -> {
                 title = intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() } ?: title
                 playing = intent?.getBooleanExtra(EXTRA_PLAYING, playing) ?: playing
+                val cover = intent?.getStringExtra(EXTRA_COVER).orEmpty()
+                if (cover != coverUrl) {
+                    coverUrl = cover
+                    coverBitmap = null
+                    loadCover(cover)
+                }
             }
         }
         updateState()
@@ -76,7 +82,7 @@ class BackgroundAudioService : Service() {
     }
 
     override fun onDestroy() {
-        abandonAudioFocus()
+        destroyed = true
         wakeLock?.takeIf { it.isHeld }?.release()
         wakeLock = null
         mediaSession?.isActive = false
@@ -87,7 +93,6 @@ class BackgroundAudioService : Service() {
 
     private fun updateState() {
         if (playing) {
-            requestAudioFocus()
             wakeLock?.takeIf { !it.isHeld }?.acquire(WAKE_LOCK_TIMEOUT_MS)
         } else {
             wakeLock?.takeIf { it.isHeld }?.release()
@@ -96,6 +101,7 @@ class BackgroundAudioService : Service() {
             MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, "PandaTv")
+                .apply { coverBitmap?.let { putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) } }
                 .build(),
         )
         mediaSession?.setPlaybackState(
@@ -138,6 +144,7 @@ class BackgroundAudioService : Service() {
         }
         return builder
             .setSmallIcon(R.mipmap.ic_launcher)
+            .apply { coverBitmap?.let { setLargeIcon(it) } }
             .setContentTitle(title)
             .setContentText(if (playing) "正在后台播放" else "已暂停")
             .setContentIntent(openIntent)
@@ -161,6 +168,45 @@ class BackgroundAudioService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+    /** Download cover art off-thread; any failure silently keeps the app icon. */
+    private fun loadCover(url: String) {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return
+        if (url == coverLoadingUrl) return
+        coverLoadingUrl = url
+        Thread {
+            val bitmap = runCatching {
+                val connection = URL(url).openConnection() as HttpURLConnection
+                connection.connectTimeout = 8000
+                connection.readTimeout = 8000
+                connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) PandaTv")
+                // Many poster CDNs hotlink-protect by Referer; send the origin.
+                runCatching {
+                    val parsed = URL(url)
+                    connection.setRequestProperty("Referer", "${parsed.protocol}://${parsed.host}/")
+                }
+                connection.inputStream.use { input ->
+                    val raw = BitmapFactory.decodeStream(input) ?: return@use null
+                    val max = 512
+                    if (raw.width <= max && raw.height <= max) raw
+                    else {
+                        val scale = max.toFloat() / maxOf(raw.width, raw.height)
+                        Bitmap.createScaledBitmap(
+                            raw,
+                            (raw.width * scale).toInt().coerceAtLeast(1),
+                            (raw.height * scale).toInt().coerceAtLeast(1),
+                            true,
+                        )
+                    }
+                }
+            }.getOrNull()
+            if (bitmap != null && url == coverUrl) {
+                coverBitmap = bitmap
+                // Refresh metadata + notification with the artwork.
+                android.os.Handler(mainLooper).post { if (!destroyed) updateState() }
+            }
+        }.start()
+    }
+
     private fun createChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = getSystemService(NotificationManager::class.java) ?: return
@@ -173,39 +219,6 @@ class BackgroundAudioService : Service() {
         )
     }
 
-    private fun requestAudioFocus() {
-        val audioManager = getSystemService(AudioManager::class.java) ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val request = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build(),
-                )
-                .setOnAudioFocusChangeListener(audioFocusListener)
-                .build()
-                .also { audioFocusRequest = it }
-            audioManager.requestAudioFocus(request)
-        } else {
-            @Suppress("DEPRECATION")
-            audioManager.requestAudioFocus(
-                audioFocusListener,
-                AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN,
-            )
-        }
-    }
-
-    private fun abandonAudioFocus() {
-        val audioManager = getSystemService(AudioManager::class.java) ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        } else {
-            @Suppress("DEPRECATION")
-            audioManager.abandonAudioFocus(audioFocusListener)
-        }
-    }
 
     companion object {
         private const val CHANNEL_ID = "background_audio"
@@ -216,15 +229,17 @@ class BackgroundAudioService : Service() {
         const val ACTION_STOP = "app.panda.mobile.BACKGROUND_AUDIO_STOP"
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_PLAYING = "playing"
+        private const val EXTRA_COVER = "cover"
 
         /** Set by MainActivity; forwards notification/session controls to the web player. */
         @Volatile
         var control: ((String) -> Unit)? = null
 
-        fun update(context: Context, title: String, playing: Boolean) {
+        fun update(context: Context, title: String, playing: Boolean, cover: String = "") {
             val intent = Intent(context, BackgroundAudioService::class.java)
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_PLAYING, playing)
+                .putExtra(EXTRA_COVER, cover)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
