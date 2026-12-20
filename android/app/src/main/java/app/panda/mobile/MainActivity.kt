@@ -174,7 +174,7 @@ class MainActivity : Activity() {
     // so explicit user/notification pause is never fought.
     private val backgroundWatchdog: Runnable = object : Runnable {
         override fun run() {
-            if (!activityBackgrounded || !backgroundPlaying || isFinishing || isDestroyed) return
+            if (!activityBackgrounded || isFinishing || isDestroyed) return
             try {
                 webView.onResume()
             } catch (_: Exception) {
@@ -202,19 +202,27 @@ class MainActivity : Activity() {
     }
 
     private fun keepWebMediaAlive() {
-        if (!backgroundPlaying || !::webView.isInitialized || isFinishing || isDestroyed) return
+        // Deliberately not gated on backgroundPlaying: if the JS playing
+        // report was lost during autoplay startup, gating here meant the
+        // background signal/watchdog never ran and playback just stopped.
+        // JS adopts desired state from the still-playing video on the
+        // background signal and stands down after explicit pause, so
+        // running this unconditionally cannot fight user intent.
+        if (!::webView.isInitialized || isFinishing || isDestroyed) return
         // First-background race: the foreground service may not have finished
         // starting when the user backgrounds right after pressing play, and
         // Chromium's hidden-page pause can land before document.hidden
         // flips. Re-assert the service now, tell JS it is backgrounding
         // before that pause arrives, and retry from native timers (JS
         // timers can be frozen in a hidden page; these cannot).
-        BackgroundAudioService.update(this, backgroundTitle, playing = true, cover = backgroundCover)
+        if (backgroundPlaying) {
+            BackgroundAudioService.update(this, backgroundTitle, playing = true, cover = backgroundCover)
+        }
         sendBackgroundAudioControl("background")
         cancelBackgroundResumeRetries()
         for (delayMs in longArrayOf(200, 600, 1500, 3000, 5000, 8000)) {
             val retry = Runnable {
-                if (!backgroundPlaying || isFinishing || isDestroyed) return@Runnable
+                if (!activityBackgrounded || isFinishing || isDestroyed) return@Runnable
                 try {
                     webView.onResume()
                 } catch (_: Exception) {
@@ -530,12 +538,14 @@ class MainActivity : Activity() {
                 if (!backgroundPlaying) cancelBackgroundResumeRetries()
                 backgroundTitle = action.payload.get("title")?.asString?.takeIf { it.isNotBlank() } ?: "PandaTv"
                 backgroundCover = action.payload.get("cover")?.asString.orEmpty()
-                BackgroundAudioService.update(
-                    this,
-                    backgroundTitle,
-                    playing = backgroundPlaying,
-                    cover = backgroundCover,
-                )
+                runCatching {
+                    BackgroundAudioService.update(
+                        this,
+                        backgroundTitle,
+                        playing = backgroundPlaying,
+                        cover = backgroundCover,
+                    )
+                }
             }
             "stopped" -> {
                 backgroundPlaying = false

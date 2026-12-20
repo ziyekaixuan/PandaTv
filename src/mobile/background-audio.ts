@@ -77,6 +77,27 @@ function syncMediaSession(state: PlaybackState, title: string, cover: string) {
   }
 }
 
+/**
+ * Register desired-playing from observed playback, not just play events.
+ * Autoplay startup can lose the registration: source attach/retry fires
+ * emptied or a visible pause that clears desiredPlaying, and the resumed
+ * play/playing event may not re-fire (or its report is deduped / missed
+ * natively), so backgrounding then looks like "not desired" and nothing
+ * resumes it. A manual pause+play re-registers, which is why that worked.
+ * Adoption only happens from a video that is actually playing while the
+ * page is visible (or at the backgrounding signal, before Chromium's
+ * pause lands); explicit pause leaves the video paused, so adoption can
+ * never fight user/notification pause.
+ */
+function adoptPlaying(video: HTMLVideoElement) {
+  currentVideo = video
+  if (!desiredPlaying) {
+    desiredPlaying = true
+    lastReport = '' // force re-report: native may have missed the first one
+  }
+  report('playing')
+}
+
 function clearResumeTimers() {
   for (const timer of resumeTimers) window.clearTimeout(timer)
   resumeTimers = []
@@ -154,16 +175,23 @@ export function installBackgroundAudio() {
 
   document.addEventListener('play', event => {
     if (!isVideo(event.target)) return
-    currentVideo = event.target
-    desiredPlaying = true
-    report('playing')
+    adoptPlaying(event.target)
   }, true)
   document.addEventListener('playing', event => {
     if (!isVideo(event.target)) return
-    currentVideo = event.target
-    desiredPlaying = true
     clearResumeTimers()
-    report('playing')
+    adoptPlaying(event.target)
+  }, true)
+  // State reconciliation: timeupdate fires ~4x/s during real playback.
+  // If desiredPlaying was lost during autoplay startup, re-register it
+  // (and re-report so the native service/notification start) while the
+  // page is still visible. Guarded to visible only: in background a
+  // notification pause must never be adopted back.
+  document.addEventListener('timeupdate', event => {
+    if (!isVideo(event.target)) return
+    const video = event.target
+    if (backgrounded || pageHidden() || video.paused || video.ended) return
+    if (!desiredPlaying || currentVideo !== video) adoptPlaying(video)
   }, true)
   document.addEventListener('pause', event => {
     if (!isVideo(event.target) || event.target !== currentVideo) return
@@ -189,6 +217,11 @@ export function installBackgroundAudio() {
   }, true)
   document.addEventListener('emptied', event => {
     if (!isVideo(event.target) || event.target !== currentVideo) return
+    // Source switch / auto-next while backgrounded: keep desiredPlaying
+    // and the service alive; the next source's play event (or the native
+    // watchdog) resumes it. Visible emptied means leaving/clearing the
+    // player, which does clear desired state.
+    if (backgrounded && desiredPlaying) return
     currentVideo = null
     desiredPlaying = false
     clearResumeTimers()
@@ -217,8 +250,12 @@ export function installBackgroundAudio() {
     } else if (action === 'background') {
       // Native shell is backgrounding: mark it before Chromium's pause
       // lands (it can precede document.hidden flipping) and pre-arm the
-      // auto-resume timers.
+      // auto-resume timers. If the video is still playing right now,
+      // playback is by definition desired -- adopt it even if autoplay
+      // startup lost the registration; an explicit pause would have
+      // left the video paused, so this cannot override user intent.
       backgrounded = true
+      if (!video.paused && !video.ended) adoptPlaying(video)
       if (desiredPlaying && !video.ended) scheduleResume()
     } else if (action === 'foreground') {
       backgrounded = false
@@ -244,6 +281,14 @@ export function installBackgroundAudio() {
   // handler; whichever runs, explicit pause/stop clears desiredPlaying and
   // the watchdog stands down.
   window.setInterval(() => {
+    if (!backgrounded && !pageHidden()) {
+      // Visible reconciliation backstop (in case timeupdate is sparse):
+      // a playing video on a visible page is desired playback.
+      const playing = document.querySelector('video')
+      if (playing && !playing.paused && !playing.ended
+        && (!desiredPlaying || currentVideo !== playing)) adoptPlaying(playing)
+      return
+    }
     const video = currentVideo
     if (!desiredPlaying || !backgrounded || !video || video.ended) return
     if (video.paused) void video.play().catch(() => {})
