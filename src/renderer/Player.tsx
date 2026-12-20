@@ -457,6 +457,8 @@ function PlayerMedia({
   const mobileWatch = embedded && mobile
   const mobileFullscreen = Boolean(mobileWatch && fullscreenView)
   const activeFullscreenGestures = mobileFullscreen && fullscreen
+  // Portrait (mini) player gets the same hold-to-boost / swipe-to-seek gestures.
+  const activeGestures = activeFullscreenGestures || Boolean(mobileWatch && mini)
   const appleMobile = isAppleMobile(platform)
   const danmuOptions = useMemo(() => ({
     opacity: danmuOpacity,
@@ -1437,7 +1439,7 @@ function PlayerMedia({
     setIdle(true)
   }
   const gestures = usePlayerGestures({
-    video, idle: hideControls, enabled: activeFullscreenGestures && ready && !casting && !danmuOpen && !panelOpen && !error,
+    video, idle: hideControls, enabled: activeGestures && ready && !casting && !danmuOpen && !panelOpen && !error,
     onToggle: play, onSeek: seekTo, onReveal: wake, onHide: hide,
   })
   useEffect(() => {
@@ -1459,6 +1461,8 @@ function PlayerMedia({
     // the same video element, now inline. Only accept a tap begun inline.
     const inlineTap = inlinePress.current || event.detail === 0
     inlinePress.current = false
+    // Gesture hook already handled tap/double-tap/hold/swipe in portrait.
+    if (mobile && mini && !legacyTouch && ready && !casting && !error) return
     if (danmuOpen) setDanmuOpen(false)
     else if (!mobile) play()
     else if ((legacyTouch || (inlineTap && mini)) && !casting && !busy && !error) {
@@ -1584,7 +1588,7 @@ function PlayerMedia({
     onPointerDown={mobile ? undefined : wake} onFocus={wake} onKeyDown={wake}>
     <video className="player__video" ref={video} playsInline preload="auto" crossOrigin="anonymous" poster={embedded ? undefined : (item.backdrop ?? undefined)}
       onPointerDownCapture={() => { inlinePress.current = mini }}
-      {...(activeFullscreenGestures ? gestures.handlers : {})} onContextMenu={mobile ? event => event.preventDefault() : undefined}
+      {...(activeGestures ? gestures.handlers : {})} onContextMenu={mobile ? event => event.preventDefault() : undefined}
       onClick={onVideoClick} onDoubleClick={mobile ? undefined : toggleFullscreen} />
     <img className="player__handoff" ref={handoff} alt="" aria-hidden="true" />
     {mobileError && <MediaImage className="player__error-art" src={item.backdrop ?? item.poster} />}
@@ -1617,7 +1621,7 @@ function PlayerMedia({
       {busy && !error && <span className="spinner" role="status" aria-label={extra.loading} />}
       {error ? <PlaybackError error={error} retry={() => retry()} lines={lines} onChangeLine={changeLine} portalContainer={appHost} /> : null}
     </div>}
-    {gestures.showBoostHint || gestures.preview ? <div className="player__gesture" data-speed={dataAttr(gestures.showBoostHint)} role="status">
+    {gestures.boosting || gestures.preview ? <div className="player__gesture" data-speed={dataAttr(gestures.boosting && !gestures.preview)} role="status">
       {gestures.preview ? <>
         <Icon name={gestures.preview.delta < 0 ? 'rewind' : 'forward'} />
         <time>{clock(position)}</time>

@@ -3305,7 +3305,8 @@
   }
 
   .app[data-mobile] .player[data-mini] .player__video {
-    touch-action: manipulation;
+    /* pan-y keeps page scroll; horizontal drags reach the seek gesture. */
+    touch-action: pan-y;
   }
 
   .app[data-mobile] .player__gesture {

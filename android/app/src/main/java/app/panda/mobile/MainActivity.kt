@@ -153,10 +153,35 @@ class MainActivity : Activity() {
         }
     }
 
-    // Deliberately no onPause()/webView.onPause(): background audio playback
-    // must keep the web player's media and timers running when the app is
-    // backgrounded or the screen turns off. BackgroundAudioService keeps the
-    // process alive and provides notification controls.
+    // Background audio: never webView.onPause(). Chromium still suspends
+    // media when the page hides, so counter it here: webView.onResume()
+    // keeps the renderer/timers alive, and the JS side auto-resumes any
+    // hidden-page pause while playback is desired. BackgroundAudioService
+    // (foreground, mediaPlayback) keeps the process alive.
+    private var backgroundPlaying: Boolean = false
+
+    override fun onPause() {
+        super.onPause()
+        keepWebMediaAlive()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        keepWebMediaAlive()
+    }
+
+    private fun keepWebMediaAlive() {
+        if (!backgroundPlaying || !::webView.isInitialized || isFinishing || isDestroyed) return
+        try {
+            webView.onResume()
+        } catch (_: Exception) {
+            // WebView may be tearing down; JS auto-resume is the fallback.
+        }
+        evaluateJavascript(
+            "window.__pandaBackgroundAudioControl&&window.__pandaBackgroundAudioControl('resume')",
+            null,
+        )
+    }
 
     override fun onResume() {
         super.onResume()
@@ -438,15 +463,19 @@ class MainActivity : Activity() {
     private fun handleBackgroundAudio(action: NativeAction) {
         when (action.payload.get("state")?.asString) {
             "playing", "paused" -> {
+                backgroundPlaying = action.payload.get("state")?.asString == "playing"
                 val title = action.payload.get("title")?.asString?.takeIf { it.isNotBlank() } ?: "PandaTv"
                 BackgroundAudioService.update(
                     this,
                     title,
-                    playing = action.payload.get("state")?.asString == "playing",
+                    playing = backgroundPlaying,
                     cover = action.payload.get("cover")?.asString.orEmpty(),
                 )
             }
-            "stopped" -> BackgroundAudioService.stop(this)
+            "stopped" -> {
+                backgroundPlaying = false
+                BackgroundAudioService.stop(this)
+            }
         }
     }
 
