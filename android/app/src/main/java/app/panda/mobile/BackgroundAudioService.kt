@@ -66,6 +66,7 @@ class BackgroundAudioService : Service() {
             ACTION_PAUSE -> { playing = false; control?.invoke("pause") }
             ACTION_STOP -> {
                 control?.invoke("stop")
+                stopForegroundAndNotification()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -84,8 +85,26 @@ class BackgroundAudioService : Service() {
         return START_STICKY
     }
 
+    /**
+     * Explicitly drop the foreground notification. stopService/stopSelf
+     * alone can leave the media notification lingering on some OEM builds
+     * until the process dies; stopForeground(REMOVE) + cancel guarantees
+     * it disappears the moment playback stops.
+     */
+    private fun stopForegroundAndNotification() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+            ?.cancel(NOTIFICATION_ID)
+    }
+
     override fun onDestroy() {
         destroyed = true
+        stopForegroundAndNotification()
         wakeLock?.takeIf { it.isHeld }?.release()
         wakeLock = null
         mediaSession?.isActive = false

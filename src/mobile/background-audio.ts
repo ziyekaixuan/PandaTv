@@ -222,11 +222,30 @@ export function installBackgroundAudio() {
     // watchdog) resumes it. Visible emptied means leaving/clearing the
     // player, which does clear desired state.
     if (backgrounded && desiredPlaying) return
+    stopSession()
+  }, true)
+
+  // Leaving the player unmounts the <video> element. Its cleanup calls
+  // pause()/removeAttribute('src')/load(), but those pause/emptied events
+  // are queued async and, once the element is detached, never bubble to
+  // the document listeners above -- so 'stopped' was never reported and
+  // the notification/foreground service lingered until the app exited.
+  // Detect detachment directly instead of relying on those events.
+  function stopSession() {
     currentVideo = null
     desiredPlaying = false
     clearResumeTimers()
     report('stopped')
-  }, true)
+  }
+  function checkDetached() {
+    if (currentVideo && !document.contains(currentVideo)) stopSession()
+  }
+  if (typeof MutationObserver !== 'undefined') {
+    new MutationObserver(checkDetached).observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+    })
+  }
 
   function control(action: string) {
     if (action === 'background') backgrounded = true
@@ -287,6 +306,7 @@ export function installBackgroundAudio() {
   // handler; whichever runs, explicit pause/stop clears desiredPlaying and
   // the watchdog stands down.
   window.setInterval(() => {
+    checkDetached()
     if (!backgrounded && !pageHidden()) {
       // Visible reconciliation backstop (in case timeupdate is sparse):
       // a playing video on a visible page is desired playback.
