@@ -41,7 +41,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : Activity() {
     private lateinit var rootLayout: FrameLayout
-    private lateinit var webView: WebView
+    private lateinit var webView: BackgroundWebView
     private var proxyServer: LocalProxyServer? = null
     private var mobileUpdater: MobileUpdater? = null
     private var pendingInstallApk: File? = null
@@ -217,6 +217,9 @@ class MainActivity : Activity() {
         // timers can be frozen in a hidden page; these cannot).
         if (backgroundPlaying) {
             BackgroundAudioService.update(this, backgroundTitle, playing = true, cover = backgroundCover)
+            // Arm the visibility shield now, in onPause/onStop, before the
+            // framework propagates window GONE to the WebView.
+            webView.keepMediaAlive = true
         }
         sendBackgroundAudioControl("background")
         cancelBackgroundResumeRetries()
@@ -405,7 +408,7 @@ class MainActivity : Activity() {
         controller.isAppearanceLightNavigationBars = false
     }
 
-    private fun createWebView(server: LocalProxyServer): WebView = WebView(this).apply {
+    private fun createWebView(server: LocalProxyServer): BackgroundWebView = BackgroundWebView(this).apply {
         setBackgroundColor(getColor(R.color.ink_950))
         overScrollMode = View.OVER_SCROLL_NEVER
         settings.apply {
@@ -535,6 +538,10 @@ class MainActivity : Activity() {
         when (action.payload.get("state")?.asString) {
             "playing", "paused" -> {
                 backgroundPlaying = action.payload.get("state")?.asString == "playing"
+                // Drive the window-visibility shield: while playback is
+                // desired, Chromium must never see the window hide (see
+                // BackgroundWebView); pause releases it immediately.
+                if (::webView.isInitialized) webView.keepMediaAlive = backgroundPlaying
                 if (!backgroundPlaying) cancelBackgroundResumeRetries()
                 backgroundTitle = action.payload.get("title")?.asString?.takeIf { it.isNotBlank() } ?: "PandaTv"
                 backgroundCover = action.payload.get("cover")?.asString.orEmpty()
@@ -549,6 +556,7 @@ class MainActivity : Activity() {
             }
             "stopped" -> {
                 backgroundPlaying = false
+                if (::webView.isInitialized) webView.keepMediaAlive = false
                 cancelBackgroundResumeRetries()
                 BackgroundAudioService.stop(this)
             }
