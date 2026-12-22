@@ -152,6 +152,8 @@ data class Playback(
     val publicMedia: Boolean = false,
     val builtIn: Boolean = false,
     val mediaHeaderAddress: String? = null,
+    val lineKey: String? = null,
+    val drpy: Boolean = false,
 )
 
 data class HistoryEntry(

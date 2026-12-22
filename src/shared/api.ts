@@ -87,6 +87,7 @@ export interface PandaBridge {
     playbackRules(): Promise<PlaybackRuntimeRules>
     prepareSwitch(id: string, episode: number, options: { quality: Quality; retry?: boolean; userRetry?: boolean; tryCooledLast?: boolean; failure?: 'probe' | 'stall'; from?: string; automatic?: boolean; episodeKey?: string; failedCandidates?: string[] }): Promise<Playback>
     acceptSwitch(id: string, episode: number, selectionId: number, episodeKey?: string): Promise<boolean>
+    confirmPlayback(id: string, episode: number, lineKey: string, episodeKey?: string): Promise<void>
     /** Layered time alignment for a source switch. The renderer supplies frame scores, never thresholds. */
     align(input: AlignInput): Promise<AlignmentResult>
     /** The episode from the one source the viewer picked. */

@@ -81,6 +81,27 @@ class PlaybackPreferencesTest {
     }
 
     @Test
+    fun `a decoded line wins over an earlier preload until it fails or the viewer picks another`() = runBlocking {
+        val playback = service(mapOf(("one" to 1) to 300L, ("three" to 1) to 300L,
+            ("two" to 2) to 150L, ("three" to 2) to 300L))
+        val first = playback.resolve(item, 1)
+        assertEquals("two", first.sourceKey)
+        assertEquals("one", playback.resolve(item, 2).sourceKey)
+        playback.confirmPlayback(item.id, 1, requireNotNull(first.lineKey))
+        val second = playback.resolve(item, 2)
+        assertEquals("two", second.sourceKey)
+        assertEquals(false, playback.sources(item, 2).manual)
+        val refreshed = playback.resolve(item, 2, retry = true, switchingFrom = second)
+        assertEquals(second.lineKey, refreshed.lineKey)
+        val backup = playback.resolve(item, 2, retry = true, switchingFrom = refreshed,
+            failedCandidates = setOf(requireNotNull(refreshed.candidateId)))
+        assertEquals("one", backup.sourceKey)
+        assertEquals("three", playback.resolve(item, 2, from = "three").sourceKey)
+        playback.confirmPlayback(item.id, 2, requireNotNull(backup.lineKey))
+        assertEquals("three", playback.resolve(item, 3).sourceKey)
+    }
+
+    @Test
     fun `manual choice replaces a previously completed next episode preload`() = runBlocking {
         val playback = service(mapOf(("two" to 2) to 300L, ("three" to 2) to 400L))
         assertEquals("one", URI(playback.resolve(item, 2).url).host.substringBefore("-media"))

@@ -11,12 +11,10 @@ import {
 import {
   buildMobileDanmuComments,
   mobileDanmuPlacement,
-  MOBILE_DANMU_FONT_FAMILY,
   MOBILE_DANMU_SCHEDULE_LEAD_MS,
-  type MobileDanmuComment,
   type MobileDanmuPlacement,
 } from './danmu-mobile'
-import { DanmuLaneScheduler, installDanmuLaneGuard } from './danmu-lanes'
+import { installDanmuLaneGuard, mobileDanmuTimeline } from './danmu-lanes'
 import { isPlayerRotated } from './player-coordinates'
 
 const emptyComments: NonNullable<DanmuOverlayProps['comments']> = []
@@ -132,47 +130,25 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
 
     let initial = measure()
     viewportRef.current = initial.viewport
-    const pool: MobileDanmuComment[] = buildMobileDanmuComments(comments, optionsRef.current, initial.placement.fontSize)
-    const scheduler = new DanmuLaneScheduler()
-    const measureContext = document.createElement('canvas').getContext('2d')
-    const measureCommentWidth = (text: string, fontSize: number) => {
-      if (!measureContext) return text.length * fontSize
-      measureContext.font = `500 ${fontSize}px ${MOBILE_DANMU_FONT_FAMILY}`
-      return measureContext.measureText(text).width
-    }
-    let laneLayout = { placement: initial.placement, viewport: initial.viewport }
-    const configureLanes = () => scheduler.configure({
-      laneCount: laneLayout.placement.area.lines,
-      fontSize: laneLayout.placement.fontSize,
-      containerWidth: laneLayout.viewport.width,
-      playbackRate: video.playbackRate || 1,
-    }, pool, measureCommentWidth)
-    configureLanes()
-
-    const freshComments = () => {
-      const threshold = Math.max(0, Math.round(video.currentTime * 1000) - 50)
-      const fresh: MobileDanmuComment[] = []
-      for (const comment of pool) {
-        comment.attached_ = false
-        if (comment.at >= threshold) fresh.push(comment)
-      }
-      return fresh
-    }
+    const pool = buildMobileDanmuComments(comments, optionsRef.current, initial.placement.fontSize)
+    let appliedLines = initial.placement.area.lines
+    const freshTimeline = () => mobileDanmuTimeline(pool, Math.max(0, Math.round(video.currentTime * 1000) - 50), appliedLines)
+    let timeline = freshTimeline()
 
     const engine = new DanmuJs({
       container: stage,
       player: video,
-      comments: freshComments(),
+      comments: timeline.comments,
       defaultOff: true,
       needResizeObserver: false,
       chaseEffect: true,
-      highScorePriority: false,
+      highScorePriority: true,
       bulletOffset: 0,
       interval: MOBILE_DANMU_SCHEDULE_LEAD_MS,
       area: { start: 0, end: 1, lines: initial.placement.area.lines },
       channelSize: initial.placement.channelSize,
     })
-    const uninstallLanes = installDanmuLaneGuard(engine, scheduler)
+    const uninstallLanes = installDanmuLaneGuard(engine, () => timeline.fixedTimes)
 
     let appliedFontSize = initial.placement.fontSize
     let appliedChannelSize = initial.placement.channelSize
@@ -182,9 +158,9 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
     let appliedHeight = initial.viewport.height
 
     const applyPlacement = (next: MobileDanmuPlacement, viewport: DanmuViewport) => {
-      const lanesChanged = next.area.lines !== laneLayout.placement.area.lines || next.fontSize !== laneLayout.placement.fontSize
-      laneLayout = { placement: next, viewport }
-      if (lanesChanged) configureLanes()
+      const lanesChanged = next.area.lines !== appliedLines
+      const fixedAllowedChanged = (next.area.lines >= 2) !== (appliedLines >= 2)
+      appliedLines = next.area.lines
       const fontChanged = next.fontSize !== appliedFontSize || next.channelSize !== appliedChannelSize
       if (fontChanged) {
         for (const comment of pool) comment.style.fontSize = `${next.fontSize}px`
@@ -193,6 +169,10 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
         appliedChannelSize = next.channelSize
       }
       if (lanesChanged || fontChanged) engine.setArea({ start: 0, end: 1, lines: next.area.lines })
+      if (fixedAllowedChanged) {
+        timeline = freshTimeline()
+        engine.updateComments(timeline.comments, true)
+      }
       if (next.opacity !== appliedOpacity) {
         engine.setOpacity(next.opacity)
         appliedOpacity = next.opacity
@@ -235,7 +215,8 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
     const resetTimeline = () => {
       pauseEngine()
       engine.stop()
-      engine.updateComments(freshComments(), true)
+      timeline = freshTimeline()
+      engine.updateComments(timeline.comments, true)
       layout()
       startEngine()
     }
@@ -253,10 +234,7 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
     const onSeeking = () => pauseEngine()
     const onSeeked = () => resetTimeline()
     const onLoadedMetadata = () => resetTimeline()
-    const onRateChange = () => {
-      engine.setPlayRate('scroll', video.playbackRate || 1)
-      configureLanes()
-    }
+    const onRateChange = () => engine.setPlayRate('scroll', video.playbackRate || 1)
     const onVisibility = () => {
       if (document.hidden) pauseEngine()
       else if (!video.paused && !video.ended) startEngine()

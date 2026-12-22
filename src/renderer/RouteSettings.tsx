@@ -5,6 +5,7 @@ import { extra } from '../copy.extra'
 import type { CustomRoutesSnapshot } from '../shared/custom-routes'
 import type { DrpyGroupSummary, DrpyRoutesSnapshot } from '../shared/drpy-routes'
 import { MAX_ROUTE_BYTES, MAX_ROUTE_NAME } from '../shared/custom-route-constants'
+import { inspectDrpyScript } from '../shared/drpy-script'
 import { ErrorState, Icon, Spinner, Tabs } from './components'
 import { isMobilePlatform } from './device'
 import { useBackHandler } from './router'
@@ -407,45 +408,48 @@ function DrpyUpload({ busy, feedback, cancel, save }: {
   const [reading, setReading] = useState(false)
   const [problem, setProblem] = useState('')
   const fileInput = useRef<HTMLInputElement>(null)
+  const fileLabel = (file: string) => file.replace(/\.js$/i, '').slice(0, MAX_ROUTE_NAME)
   const changeAddress = (address: string) => {
     setInput(address)
-    setName('')
+    if (name === fileLabel(fileName)) setName('')
     setFileName('')
     setProblem('')
   }
   const choose = (file: File | undefined) => {
     if (!file) return
-    if (mobile) changeAddress('')
-    if (file.size > MAX_ROUTE_BYTES) { setProblem(extra.drpyFormat); return }
+    changeAddress('')
+    if (!/\.js$/i.test(file.name)) { setProblem(extra.drpyFileType); return }
+    if (file.size > MAX_ROUTE_BYTES) { setProblem(extra.drpyStorageLimit); return }
     setReading(true)
     const reader = new FileReader()
     reader.onload = () => {
       const content = String(reader.result ?? '')
-      if (mobile && (!content.trim() || /^\s*https?:\/\//i.test(content))) {
-        setProblem(extra.drpyFormat)
+      if (!inspectDrpyScript(content)) {
+        setProblem(extra.drpyScriptFormat)
         return
       }
       setInput(content)
-      const label = file.name.replace(/\.json$/i, '').slice(0, MAX_ROUTE_NAME)
-      setName(current => current || label)
+      setName(current => current || fileLabel(file.name))
       setFileName(file.name)
       setProblem('')
     }
-    reader.onerror = () => setProblem(extra.drpyFileRead)
+    reader.onerror = reader.onabort = () => setProblem(extra.drpyFileRead)
     reader.onloadend = () => setReading(false)
     reader.readAsText(file)
   }
-  const remote = mobile && !fileName
-  const canAdd = !busy && !reading && (remote ? /^https?:\/\/\S+$/i.test(input.trim()) : Boolean(input.trim()))
+  const remote = /^https?:\/\/\S+$/i.test(input.trim())
+  const canAdd = !busy && !reading && (mobile && !fileName ? remote : Boolean(input.trim()))
   const picker = <>
     <button type="button" className={mobile ? 'btn drpy-upload__action' : 'btn btn--primary drpy-upload__action'}
       disabled={busy || reading} onClick={() => fileInput.current?.click()}>{extra.drpyUploadFile}</button>
-    <input ref={fileInput} type="file" accept=".json,application/json" hidden disabled={busy || reading}
+    <input ref={fileInput} type="file" accept=".js,text/javascript,application/javascript" hidden disabled={busy || reading}
       onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; choose(file) }} />
   </>
   return <form className="route-settings__form drpy-upload" onSubmit={event => {
     event.preventDefault()
-    if (canAdd) save(name, input)
+    if (!canAdd) return
+    if (!remote && !inspectDrpyScript(input)) { setProblem(extra.drpyScriptFormat); return }
+    save(name, input)
   }}>
     {mobile ? <>
       {picker}
@@ -466,13 +470,17 @@ function DrpyUpload({ busy, feedback, cancel, save }: {
         </p>
       </section>
       <label>{extra.drpyConfigInput}
-        <textarea className="route-settings__input" value={input} onChange={event => setInput(event.target.value)}
+        <textarea className="route-settings__input" value={input} onChange={event => {
+          const value = event.target.value
+          if (!value || /^\s*https?:\/\//i.test(value)) changeAddress(value)
+          else { setInput(value); setProblem('') }
+        }}
           placeholder={extra.drpyConfigHint} maxLength={MAX_ROUTE_BYTES} autoCapitalize="off" autoCorrect="off" spellCheck={false}
-          rows={6} disabled={busy} />
+          rows={6} disabled={busy || reading} />
       </label>
       <label>{extra.drpyConfigName}
         <input className="route-settings__input" value={name} onChange={event => setName(event.target.value)} maxLength={MAX_ROUTE_NAME}
-          autoComplete="off" spellCheck={false} disabled={busy} />
+          autoComplete="off" spellCheck={false} disabled={busy || reading} />
       </label>
     </>}
     {problem && <p className="route-settings__feedback route-settings__feedback--error" role="alert">{problem}</p>}

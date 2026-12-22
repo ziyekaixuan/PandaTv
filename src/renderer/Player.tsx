@@ -45,7 +45,8 @@ const RESOLVE_TRIES = 2
 const RESOLVE_AGAIN_MS = 800
 const AUTO_LINE = '@automatic'
 const SPEED_ITEMS = SPEEDS.map(value => ({ value, label: speedLabel(value) }))
-const FINAL_ANSWERS: string[] = [extra.sourceUnavailable, extra.episodeLoginRequired, extra.noEpisode, extra.notFound, extra.invalidInput, extra.unsupportedPlayback, extra.linesExhausted, extra.customRouteNoneEnabled]
+const FINAL_ANSWERS: string[] = [extra.sourceUnavailable, extra.drpyAccessDenied, extra.drpyMissingDetail, extra.episodeLoginRequired,
+  extra.noEpisode, extra.notFound, extra.invalidInput, extra.unsupportedPlayback, extra.linesExhausted, extra.customRouteNoneEnabled]
 const finalAnswer = (error: unknown) => error instanceof Error && FINAL_ANSWERS.includes(error.message)
 /** The next episode is prepared when this little of the current one is left. */
 const PREPARE_NEXT_SECONDS = 90
@@ -366,7 +367,8 @@ function PlayerMedia({
   const switchError = rejectedSwitch?.revision === request.revision ? rejectedSwitch.error : undefined
   const error = resolvingAgain || bridgingActiveLine || (manualFailed && sourceHealthy.current) ? null : switchError ?? playback.error
   const busy = (!bridgingActiveLine && playback.loading) || waiting || (resolvingAgain && !bridgingActiveLine)
-  const hideControls = idle && !error && !busy && !casting
+  const reconnecting = request.retry && !request.userRetry && handoffPending.current
+  const hideControls = idle && !error && (!busy || reconnecting) && !casting
   const latest = useRef({ item, episode, settings: state.settings, panelOpen, danmuOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, casting })
   latest.current = { item, episode, settings: state.settings, panelOpen, danmuOpen, dragPosition, error, cancelled, volume, muted, hasAlternative, fullscreen, casting }
   const [danmuLocal, setDanmuLocal] = useState<LocalDanmuSettings>(() => localDanmuFrom(state.settings))
@@ -458,6 +460,7 @@ function PlayerMedia({
   const mobile = isMobilePlatform(platform)
   const mobileWatch = embedded && mobile
   const mobileFullscreen = Boolean(mobileWatch && fullscreenView)
+  const showExitFullscreen = fullscreen || mobileFullscreen
   const activeFullscreenGestures = mobileFullscreen && fullscreen
   // Portrait (mini) player gets the same hold-to-boost / swipe-to-seek gestures.
   const activeGestures = activeFullscreenGestures || Boolean(mobileWatch && mini)
@@ -616,10 +619,11 @@ function PlayerMedia({
   // address still has to be tried. Only the preventive low-buffer switch is rate-limited.
   const retry = (automatic = false, failure?: 'probe' | 'stall', failed?: Playback) => {
     setPendingLine(undefined)
-    if (automatic) {
-      if (failed?.candidateId) failedCandidates.current.add(failed.candidateId)
-      showOsd('refresh', extra.restoringSource)
-    } else failedCandidates.current.clear()
+    if (!automatic) failedCandidates.current.clear()
+    // A second failure before sustained progress excludes the address. On the
+    // first one let the resolver refresh the original line before falling back.
+    const reconnect = failed?.candidateId && failure && (started.current || failed.drpy) && !failedCandidates.current.has(failed.candidateId)
+    if (failed?.candidateId) failedCandidates.current.add(failed.candidateId)
     pendingSwitch.current?.abort()
     keepPosition()
     void save()
@@ -627,9 +631,10 @@ function PlayerMedia({
     // A failed candidate may have no decoded frames. Keep the snapshot from the last good line.
     handoffPending.current ||= Boolean(started.current && video.current && video.current.readyState >= 2)
     bridgeActive.current = canBridge
-    setWaiting(!canBridge); setReady(canBridge); setIdle(false)
+    setWaiting(!canBridge); setReady(canBridge)
+    if (!automatic) setIdle(false)
     if (!automatic) setResolveTries(0)
-    const rejected = failed?.candidateId ? [...failedCandidates.current] : undefined
+    const rejected = failed?.candidateId ? [...failedCandidates.current].filter(id => !reconnect || id !== failed.candidateId) : undefined
     setRequest(value => ({ revision: value.revision + 1, retry: true, retainCurrent: automatic && canBridge && !failed,
       userRetry: !automatic, retryFailure: failure, failedCandidates: rejected }))
   }
@@ -668,8 +673,7 @@ function PlayerMedia({
     if (video.current) { video.current.defaultPlaybackRate = value; video.current.playbackRate = value }
   }
   const toggleFullscreen = () => {
-    if (mobileFullscreen) return
-    void window.panda.window.fullscreen(!fullscreen).catch(error => notify(errorText(error)))
+    void window.panda.window.fullscreen(!showExitFullscreen).catch(error => notify(errorText(error)))
   }
   const flushDanmuSettings = () => {
     clearTimeout(danmuSaveTimer.current)
@@ -758,7 +762,7 @@ function PlayerMedia({
     setWaiting(false)
     if (!sourceHealthy.current) return
     setReady(true)
-    notify(extra.lineSwitchFailed)
+    if (request.from) notify(extra.lineSwitchFailed)
   }, [bridgingActiveLine, playback.error, resolvingAgain, request.from, request.revision, notify])
 
   useEffect(() => {
@@ -1088,6 +1092,9 @@ function PlayerMedia({
         const instance = hls.current
         if (!instance || recovered) return fail()
         recovered = true
+        // Reattaching the decoder already retries this address. A second failure
+        // before playback stabilizes should move on to the next candidate.
+        if (source.candidateId) failedCandidates.current.add(source.candidateId)
         if (sourceStarted) {
           captureFrame(v)
           keepPosition()
@@ -1130,7 +1137,8 @@ function PlayerMedia({
       on('durationchange', refresh); on('progress', refresh)
       on('play', () => {
         if (v.paused) return
-        startup.setEnabled(playRequested.current); setPaused(false); wake()
+        startup.setEnabled(playRequested.current); setPaused(false)
+        if (!handoffPending.current || !request.retry || request.userRetry) wake()
       })
       const takeOver = () => {
         if (!active || failed || !positioned || v.seeking || v.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return false
@@ -1156,6 +1164,9 @@ function PlayerMedia({
           showOsd('check', extra.lineSwitched)
         }
         startup.finish()
+        if (!started.current && source.lineKey) {
+          void window.panda.data.confirmPlayback(item.id, requested, source.lineKey, episodeKey).catch(() => {})
+        }
         sourceStarted = true; started.current = true; activeSource.current = source; sourceHealthy.current = true
         captureFrame(v)
         bufferScene.current = 'playing'; bufferSamples.current = []
@@ -1174,6 +1185,7 @@ function PlayerMedia({
         setWaiting(false)
       }
       on('playing', () => {
+        const reconnected = !sourceStarted && request.retry && !request.userRetry && handoffPending.current
         if (!takeOver()) return
         finishBuffering()
         alive()
@@ -1186,10 +1198,11 @@ function PlayerMedia({
           frameState = createFrameRateState()
           frameState = sampleFrameRate(frameState, { at: Date.now(), totalFrames: quality.totalVideoFrames, droppedFrames: quality.droppedVideoFrames }, activeSpeed.current, requestedSpeed.current).state
         } catch { frameState = createFrameRateState() }
-        setPaused(false); refresh(); wake()
+        setPaused(false); refresh()
+        if (!reconnected) wake()
       })
       on('pause', () => {
-        if (reattaching) return
+        if (reattaching || failed) return
         recoveryProgressFrom = undefined
         startup.setEnabled(false); frameState = createFrameRateState(); setPaused(true); setWaiting(false); setIdle(false); refresh(); void save()
       })
@@ -1329,9 +1342,12 @@ function PlayerMedia({
         if (advanced !== undefined) { lastPosition = advanced; alive() }
         const rules = playbackRules.current
         // A decoded frame alone does not finish recovery: the replacement must keep advancing.
-        if (failedCandidates.current.size && sourceHealthy.current && waitingAt === undefined && lastPosition > previousPosition) {
+        if ((recovered || failedCandidates.current.size) && sourceHealthy.current && waitingAt === undefined && lastPosition > previousPosition) {
           recoveryProgressFrom ??= lastPosition
-          if (lastPosition - recoveryProgressFrom >= (rules?.buffer.playingRiseWindowSec ?? 5)) failedCandidates.current.clear()
+          if (lastPosition - recoveryProgressFrom >= (rules?.buffer.playingRiseWindowSec ?? 5)) {
+            recovered = false
+            failedCandidates.current.clear()
+          }
         } else recoveryProgressFrom = undefined
         if (rules) {
           const sample = { at: now, position: v.currentTime, ...playbackBuffer(v.buffered, v.currentTime, v.duration) }
@@ -1346,7 +1362,7 @@ function PlayerMedia({
             now - progressAt >= rules.buffer.playingRiseWindowSec * 1000
           // This is the one preventive switch that stays on a budget: the picture still
           // advances, and moving too eagerly would only make the player flap between sources.
-          if (address === source.url && verdict.reason === 'low-buffer' && waitingForRefill && !failedCandidates.current.size && sourceHealthy.current && v.readyState >= 2 &&
+          if (!source.drpy && address === source.url && verdict.reason === 'low-buffer' && waitingForRefill && !failedCandidates.current.size && sourceHealthy.current && v.readyState >= 2 &&
             (playbackRules.current ? evaluateSwitch(switchEvents.current, now, playbackRules.current.budget).allowed : switchEvents.current.length < 2)) {
             switchEvents.current.push({ at: now, mode: 'auto' })
             retry(true)
@@ -1411,7 +1427,10 @@ function PlayerMedia({
       handoffPending.current = false
       bridgeActive.current = false
       setWaiting(false)
-      if (sourceHealthy.current) { setPendingLine(undefined); setReady(true); notify(extra.lineSwitchFailed) }
+      if (sourceHealthy.current) {
+        setPendingLine(undefined); setReady(true)
+        if (request.from) notify(extra.lineSwitchFailed)
+      }
       else if (request.from) {
         setPendingLine(undefined)
         setRejectedSwitch({ revision: request.revision, error: new Error(extra.manualLineFailed) })
@@ -1718,7 +1737,8 @@ function PlayerMedia({
         {!mini && qualityPicker}
         {!mini && linePicker}
         {!embedded && document.pictureInPictureEnabled && <IconButton name="pip" label={t.player.pip} onClick={() => void pip()} disabled={!ready} side="top" />}
-        {!mobileFullscreen && <IconButton name={fullscreen ? 'fullscreen-exit' : 'fullscreen'} label={fullscreen ? t.player.exitFullscreen : t.player.fullscreen} shortcut="F" onClick={toggleFullscreen} side="top" />}
+        <IconButton className="player__fullscreen" name={showExitFullscreen ? 'fullscreen-exit' : 'fullscreen'}
+          label={showExitFullscreen ? t.player.exitFullscreen : t.player.fullscreen} shortcut="F" onClick={toggleFullscreen} side="top" />
       </div></div>
     </div>
     {embedded && danmuPanel && appHost && createPortal(<>

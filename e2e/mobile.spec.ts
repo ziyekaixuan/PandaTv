@@ -150,8 +150,8 @@ async function mobileFixture(page: Page, platform: 'android' | 'ios' | 'ipados',
       }
       if (upstream.hostname === 'custom.catalog.example.org') {
         if (!payload.publicOnly) return route.fulfill({ status: 403 })
-        if (upstream.pathname === '/drpy.json') {
-          return route.fulfill({ json: { name: '远程测试线路', sites: [{ key: 'remote', name: '测试站', type: 3, api: './rule.js' }] } })
+        if (upstream.pathname === '/drpy.js') {
+          return route.fulfill({ contentType: 'text/javascript', body: "var rule = { title: '远程测试线路', host: 'https://video.example.org' };" })
         }
         if (upstream.pathname === '/repo.json') {
           return route.fulfill({ json: { sites: [{ name: '仓库 HTTP 片源', type: 4, api: '/vod' }], lives: [{ url: '/live.m3u' }] } })
@@ -1092,7 +1092,7 @@ for (const device of fullscreenDevices) {
         return element.scrollTop
       })
       const enter = watch.getByRole('button', { name: '全屏', exact: true })
-      const exit = watch.locator('.player__top').getByRole('button', { name: '退出全屏', exact: true })
+      const back = watch.locator('.player__top').getByRole('button', { name: '退出全屏', exact: true })
       await enter.tap()
       await expect(watch).toHaveAttribute('data-fullscreen', '')
       await expect(watch.locator('.mobile-watch__info')).toBeHidden()
@@ -1108,6 +1108,7 @@ for (const device of fullscreenDevices) {
         expect(first.height).toBeCloseTo(landscape.height)
       } else await page.setViewportSize(landscape)
       await expect(app).toHaveAttribute('data-form-factor', device.formFactor)
+      await expect(watch).toHaveAttribute('data-fullscreen-view', '')
       expect(await video.evaluate((element, previous) => element === previous, original)).toBe(true)
       await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeGreaterThan(startTime)
 
@@ -1118,10 +1119,16 @@ for (const device of fullscreenDevices) {
       expect(pause!.x + pause!.width / 2).toBeLessThan(midpoint)
       expect(speed!.x + speed!.width / 2).toBeGreaterThan(midpoint)
       await selectFullscreenSpeed(page)
-      await expect(watch.getByRole('button', { name: '退出全屏', exact: true })).toHaveCount(1)
-      if (device.platform === 'android') {
+      const exit = controls.getByRole('button', { name: '退出全屏', exact: true })
+      await expect(exit).toBeInViewport({ ratio: 1 })
+      await expect(exit.locator('use')).toHaveAttribute('href', /#fullscreen-exit$/)
+      const button = await logicalBox(page, '.player__fullscreen')
+      expect(button.right).toBeCloseTo((await logicalBox(page, '.player__bar')).right, 0)
+      await expect(back).toBeVisible()
+      if (device.formFactor === 'tablet') await exit.tap()
+      else if (device.platform === 'android') {
         expect(await page.evaluate(() => window.__pandaHandleBack?.())).toBe('handled')
-      } else await exit.tap()
+      } else await back.tap()
       await expect(watch).not.toHaveAttribute('data-fullscreen', '')
       expect(requests).toEqual([{ path, payload: { enabled: true } }])
       enterResponse.open()
@@ -1133,6 +1140,7 @@ for (const device of fullscreenDevices) {
       } else await page.setViewportSize(device.portrait)
       await expect(watch.locator('.mobile-watch__info')).toBeVisible()
       await expect(watch.locator('.player')).toHaveAttribute('data-mini', '')
+      await expect(enter).toBeInViewport()
       expect(await watch.locator('.mobile-watch__body').evaluate(element => element.scrollTop)).toBeCloseTo(inlineScroll)
       expect(await video.evaluate((element, previous) => element === previous, original)).toBe(true)
       await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeGreaterThan(startTime)
@@ -1371,7 +1379,7 @@ test('Android fullscreen danmu spans the upright player bounds after rotation', 
   }
 })
 
-test('fixed mobile danmu does not overlap scrolling danmu in rotated fullscreen', async ({ page, browserName }) => {
+test('mobile danmu scrolls from the first row above fixed comments in rotated fullscreen', async ({ page, browserName }) => {
   test.skip(browserName !== 'chromium', 'Android phone rotation runtime')
   const portrait = { width: 390, height: 844 }
   await page.setViewportSize(portrait)
@@ -1413,34 +1421,39 @@ test('fixed mobile danmu does not overlap scrolling danmu in rotated fullscreen'
 
     const report = await page.evaluate(async () => {
       const violations: Array<{ fixed: string; scroll: string; overlapX: number; overlapY: number }> = []
-      let scrollSeen = 0, fixedSeen = 0, samples = 0
+      let scrollSeen = 0, fixedSeen = 0, samples = 0, together = 0
+      let firstRowUsed = false
+      const stage = document.querySelector<HTMLElement>('.player__danmu-stage')!
       const until = performance.now() + 6_000
       while (performance.now() < until) {
-        // Failed addBullet attempts leave recycled elements parked outside the clipped
-        // stage; only placed bullets carry data-line-index.
-        const items = Array.from(document.querySelectorAll<HTMLElement>('.player__danmu-stage > div'))
-          .filter(element => element.hasAttribute('data-line-index') && element.style.top !== '')
+        const bounds = stage.getBoundingClientRect()
+        const items = Array.from(stage.querySelectorAll<HTMLElement>('[data-line-index]'))
+          .filter(element => element.style.top && element.style.opacity !== '0' && getComputedStyle(element).visibility === 'visible')
           .map(element => ({ text: element.textContent ?? '', rect: element.getBoundingClientRect() }))
-          .filter(item => item.rect.width > 1 && item.rect.height > 1)
+          .filter(({ rect }) => rect.right > bounds.left && rect.left < bounds.right && rect.top < bounds.bottom)
         const fixed = items.filter(item => item.text.startsWith('固定'))
         const scroll = items.filter(item => item.text.startsWith('滚动'))
         scrollSeen += scroll.length
         fixedSeen += fixed.length
+        if (fixed.length && scroll.length) together++
+        if (scroll.some(item => Math.abs(item.rect.top - bounds.top) < 1)) firstRowUsed = true
         samples++
         for (const left of fixed) {
           for (const right of scroll) {
             const overlapX = Math.min(left.rect.right, right.rect.right) - Math.max(left.rect.left, right.rect.left)
             const overlapY = Math.min(left.rect.bottom, right.rect.bottom) - Math.max(left.rect.top, right.rect.top)
-            if (overlapX > 1 && overlapY > 1) violations.push({ fixed: left.text, scroll: right.text, overlapX, overlapY })
+            if (right.rect.bottom > left.rect.top + 1) violations.push({ fixed: left.text, scroll: right.text, overlapX, overlapY })
           }
         }
         await new Promise(resolve => setTimeout(resolve, 120))
       }
-      return { scrollSeen, fixedSeen, samples, violations: violations.slice(0, 8) }
+      return { scrollSeen, fixedSeen, samples, together, firstRowUsed, violations: violations.slice(0, 8) }
     })
     expect(report.samples).toBeGreaterThan(10)
     expect(report.scrollSeen).toBeGreaterThan(0)
     expect(report.fixedSeen).toBeGreaterThan(0)
+    expect(report.together).toBeGreaterThan(0)
+    expect(report.firstRowUsed).toBe(true)
     expect(report.violations).toEqual([])
   } finally {
     await page.setViewportSize(portrait)
@@ -1647,7 +1660,7 @@ test('Android phone turns the app in place so fullscreen does not wait for a win
     await expect(danmuPanel).toBeHidden()
 
     const exitAt = await video.evaluate((element: HTMLVideoElement) => element.currentTime)
-    await watch.getByRole('button', { name: '退出全屏', exact: true }).tap()
+    await watch.locator('.player__bar').getByRole('button', { name: '退出全屏', exact: true }).tap()
     await expect(watch).not.toHaveAttribute('data-fullscreen', '')
     await expect(watch).not.toHaveAttribute('data-fullscreen-view', '')
     await expect(watch.locator('.mobile-watch__info')).toBeVisible()
@@ -2033,7 +2046,7 @@ test('mobile keeps imported HLS filtering independent of the default manifest', 
   expect(await manifest(importedKey)).toEqual(mixed)
 })
 
-test('mobile DRPY switches from a local file to a remote JSON address without pasting rules', async ({ page }) => {
+test('mobile DRPY switches from a local JS file to a remote JS address without pasting rules', async ({ page }) => {
   const { files } = await mobileFixture(page, 'android')
   await openSettings(page)
   await page.getByRole('button', { name: extra.routeManage, exact: true }).click()
@@ -2045,26 +2058,53 @@ test('mobile DRPY switches from a local file to a remote JSON address without pa
   await expect(tab).toHaveCSS('color', await form.locator('.dialog__title').evaluate(title => getComputedStyle(title).color))
   await expect(form.locator('.drpy-upload__primary, textarea')).toHaveCount(0)
   const address = form.getByRole('textbox', { name: extra.drpyRemoteInput, exact: true })
+  await expect(address).toHaveAttribute('placeholder', '或输入远程 JS 地址')
   const submit = form.getByRole('button', { name: extra.customRouteAdd, exact: true })
   await expect(address).toHaveAttribute('type', 'url')
   await expect(submit).toBeDisabled()
   await address.fill('{"sites":[]}')
   await expect(submit).toBeDisabled()
   await address.fill('https://custom.catalog.example.org/old.json')
-  const fileName = 'local-'.repeat(16) + 'example.json'
-  await form.locator('input[type=file]').setInputFiles({
-    name: fileName, mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(drpyRules)),
+  const picker = form.locator('input[type=file]')
+  await expect(picker).toHaveAttribute('accept', /^\.js,/)
+  await picker.setInputFiles({ name: 'old.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(drpyRules)) })
+  await expect(form.getByRole('alert')).toHaveText(extra.drpyFileType)
+  await expect(submit).toBeDisabled()
+  await picker.setInputFiles({ name: 'renamed.js', mimeType: 'text/javascript', buffer: Buffer.from(JSON.stringify(drpyRules)) })
+  await expect(form.getByRole('alert')).toHaveText(extra.drpyScriptFormat)
+  await expect(submit).toBeDisabled()
+  const fileName = 'local-'.repeat(16) + 'example.JS'
+  await picker.setInputFiles({
+    name: fileName, mimeType: 'application/javascript', buffer: Buffer.from(drpyRules.sites[0].ext.script),
   })
   await expect(form.getByText(fileName, { exact: true })).toBeVisible()
   await expect(address).toHaveValue('')
   expect(await form.locator('.route-settings__body').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
-  const url = 'https://custom.catalog.example.org/drpy.json'
+  const url = 'https://custom.catalog.example.org/drpy.js'
   await address.fill(url)
   await expect(form.getByText(fileName, { exact: true })).toHaveCount(0)
   await expect(address).toHaveCSS('outline-color', await address.evaluate(el => getComputedStyle(el).color))
   await submit.click()
   await expect(settings.getByText('远程测试线路', { exact: true })).toBeVisible()
   expect(JSON.parse(files.get('drpy-routes')!).groups).toMatchObject([{ name: '远程测试线路', kind: 'remote', url }])
+})
+
+test('tablets import the 厂长资源 DRPY script from the file picker', async ({ page, browserName }) => {
+  await page.setViewportSize({ width: 820, height: 1180 })
+  const android = browserName === 'chromium'
+  await mobileFixture(page, android ? 'android' : 'ipados')
+  await page.goto(origin + '/#/settings')
+  await expect(page.locator('.app')).toHaveAttribute('data-form-factor', 'tablet')
+  await page.getByRole('button', { name: extra.routeManage, exact: true }).click()
+  const settings = page.getByRole('dialog', { name: extra.routeManageTitle })
+  await settings.getByRole('button', { name: extra.customRouteAdd, exact: true }).click()
+  const form = page.getByRole('dialog', { name: android ? extra.customRouteAddTitle : extra.drpyUploadSubmit })
+  if (android) await form.getByRole('tab', { name: extra.customRouteAddDrpy, exact: true }).click()
+  await form.locator('input[type=file]').setInputFiles('resources/drpy/changzhang.js')
+  await expect(form.getByText('changzhang.js', { exact: true })).toBeVisible()
+  await form.getByRole('button', { name: extra.customRouteAdd, exact: true }).click()
+  await settings.getByRole('button', { name: fmt(extra.customRouteViewNamed, { name: 'changzhang' }), exact: true }).click()
+  await expect(page.locator('.drpy-site')).toContainText('厂长资源')
 })
 
 test('mobile imports a TVBox repository together with a CMS portal and opens the XML source', async ({ page, browserName }) => {
@@ -2177,18 +2217,31 @@ test('a slow default catalogue cannot block playback or change the requested epi
 })
 
 test('mobile shows verified episodes while built-in DRPY loads, starts it and switches back while paused', async ({ page, browserName }) => {
+  await checkBuiltinDrpySwitch(page, browserName === 'webkit' ? 'ios' : 'android')
+})
+
+test('iPad switches to an extensionless DRPY MP4 and preserves the paused position', async ({ page, browserName }) => {
+  test.skip(browserName !== 'webkit', 'iPadOS WebKit')
+  await page.setViewportSize({ width: 1024, height: 768 })
+  await checkBuiltinDrpySwitch(page, 'ipados')
+})
+
+async function checkBuiltinDrpySwitch(page: Page, platform: 'android' | 'ios' | 'ipados') {
   const host = await videoHost()
   page.once('close', host.close)
-  const { files, sources } = await mobileFixture(page, browserName === 'webkit' ? 'ios' : 'android', host.origin)
+  const { files, sources } = await mobileFixture(page, platform, host.origin)
   sources.splice(1)
   const user = initialUserState()
   user.settings.muted = true
   files.set(primary, JSON.stringify(user))
   const title = gate()
   const media: string[] = []
+  const formats = new Set<string | null>()
   let linesRequested = false
   await page.route(host.origin + '/__panda/seg/test-token?*', route => {
-    media.push(Buffer.from(new URL(route.request().url()).searchParams.get('u')!, 'base64url').toString())
+    const params = new URL(route.request().url()).searchParams
+    media.push(Buffer.from(params.get('u')!, 'base64url').toString())
+    formats.add(params.get('format'))
     return route.continue()
   })
   await page.route(host.origin + '/__panda/fetch', async route => {
@@ -2216,11 +2269,11 @@ test('mobile shows verified episodes while built-in DRPY loads, starts it and sw
       headers: { 'x-upstream-headers': JSON.stringify({ 'set-cookie': 'play_session=fixture; Path=/' }) }, json: { ok: true },
     })
     if (upstream.pathname === '/api/play') return route.fulfill({ json: {
-      url: 'https://media.fixture.example.org/official-' + upstream.searchParams.get('ep') + '.mp4', kind: 'mp4', line: 'official:s',
+      url: 'https://media.fixture.example.org/official-' + upstream.searchParams.get('ep'), kind: 'mp4', line: 'official:s',
     } })
     return route.fallback()
   })
-  const strip = page.locator('.episode-strip .ep')
+  const strip = page.getByRole('link', { name: /^第\d+集$/ })
   try {
     await page.goto(host.origin + '/#/detail/' + work)
     await expect(strip).toHaveCount(2)
@@ -2231,9 +2284,10 @@ test('mobile shows verified episodes while built-in DRPY loads, starts it and sw
   const video = page.locator('.player__video')
   await expect.poll(() => video.evaluate((node: HTMLVideoElement) => node.readyState)).toBeGreaterThanOrEqual(2)
   // This short fixture can already be inside the next-episode preload window on WebKit.
-  expect(media[0]).toBe('https://media.fixture.example.org/official-1.mp4')
-  const startup = media.filter(url => url !== 'https://media.fixture.example.org/official-2.mp4')
-  expect([...new Set(startup)]).toEqual(['https://media.fixture.example.org/official-1.mp4'])
+  expect(media[0]).toBe('https://media.fixture.example.org/official-1')
+  const startup = media.filter(url => url !== 'https://media.fixture.example.org/official-2')
+  expect([...new Set(startup)]).toEqual(['https://media.fixture.example.org/official-1'])
+  expect([...formats]).toEqual([platform === 'android' ? null : 'mp4'])
   await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0.5)
   await page.locator('.player__play').tap()
   await expect(video).toHaveJSProperty('paused', true)
@@ -2258,12 +2312,12 @@ test('mobile shows verified episodes while built-in DRPY loads, starts it and sw
   await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0.3)
   await strip.nth(2).tap()
   await expect(page.locator('.player__error')).toContainText(extra.manualLineFailed)
-  expect(media.some(url => url.endsWith('official-3.mp4'))).toBe(false)
+  expect(media.some(url => url.endsWith('official-3'))).toBe(false)
   await page.getByRole('button', { name: extra.chooseLine, exact: true }).tap()
   await page.getByRole('menuitemradio', { name: extra.automaticLine, exact: true }).tap()
   await expect.poll(() => page.evaluate(async id => (await window.panda.data.sources(id, 3)).current, work)).toBe(official.key)
   await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0.3)
-})
+}
 
 test('mobile late catalogue responses extend the line menu and preserve the inline player', async ({ page, browserName }) => {
   const host = await videoHost()
@@ -2418,7 +2472,7 @@ test('Android plugin settings show a plain cloud management button and isolate p
   expect(shareCloud).toBe(false)
 })
 
-test('iOS shows readonly built-in DRPY, uploads self-authored JSON from Add and plays while built-ins are disabled', async ({ page }) => {
+test('iOS shows readonly built-in DRPY, uploads self-authored JS from Add and plays while built-ins are disabled', async ({ page }) => {
   const host = await videoHost()
   page.once('close', host.close)
   const base = host.origin
@@ -2436,7 +2490,6 @@ test('iOS shows readonly built-in DRPY, uploads self-authored JSON from Add and 
     "  lazy: async function(input, ctx) { return { parse: 0, url: 'https://media.fixture.example.org/a.mp4' }; },",
     '};',
   ].join('\n')
-  const config = { name: 'iOS DRPY', sites: [{ key: 'ios', name: '苹果测试站', type: 3, api: 'assets://panda/drpy.js', ext: { script } }] }
   const builtInLine = '内置 DRPY 线路'
   await page.goto(base + '/#/settings')
   await expect(page.locator('.settings__body')).toBeVisible()
@@ -2494,9 +2547,9 @@ test('iOS shows readonly built-in DRPY, uploads self-authored JSON from Add and 
   await expect(settings).toBeVisible()
   await openAdd()
   await addDialog.locator('input[type=file]').setInputFiles({
-    name: 'ios-drpy.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(config)),
+    name: 'ios-drpy.js', mimeType: 'text/javascript', buffer: Buffer.from(script),
   })
-  await expect(addDialog.getByText('ios-drpy.json', { exact: true })).toBeVisible()
+  await expect(addDialog.getByText('ios-drpy.js', { exact: true })).toBeVisible()
   await expect(address).toHaveValue('')
   await addDialog.getByRole('button', { name: extra.customRouteAdd, exact: true }).click()
   await expect(settings).toBeVisible()
@@ -2521,7 +2574,7 @@ test('iOS shows readonly built-in DRPY, uploads self-authored JSON from Add and 
   await expect(detail.getByRole('heading', { name: 'ios-drpy', exact: true })).toBeVisible()
   await expect(detail.getByText(extra.drpyGroupEnabled, { exact: true })).toBeVisible()
   await expect(detail.locator('.drpy-site').filter({ hasText: '苹果测试站' })).toBeVisible()
-  await expect(detail.getByLabel(extra.drpyConfigText)).toHaveValue(JSON.stringify(config))
+  await expect(detail.getByLabel(extra.drpyConfigText)).toHaveValue(script)
   const disableSite = fmt(extra.drpyDisableSiteNamed, { name: '苹果测试站' })
   const enableSite = fmt(extra.drpyEnableSiteNamed, { name: '苹果测试站' })
   await detail.getByRole('button', { name: disableSite, exact: true }).click()
@@ -3733,6 +3786,35 @@ test('phone search keeps recent terms and returns to the search home after conse
   await expect(navigation).toBeVisible()
 })
 
+test('tablet home keeps the anime ranking and its scores available across rotation', async ({ page, browserName }) => {
+  const landscape = { width: 1143, height: 686 }
+  await page.setViewportSize(landscape)
+  const { files } = await mobileFixture(page, browserName === 'webkit' ? 'ipados' : 'android')
+  const at = Date.now()
+  const poster = 'https://img1.doubanio.com/view/photo/s_ratio_poster/public/p1001.jpg'
+  const items = [
+    { id: work, title: '首页推荐', type: 'movie', poster },
+    { id: 'db-1002', title: '暂未评分', type: 'anime', poster },
+    { id: 'db-1003', title: '超长动画片名'.repeat(10), type: 'anime', poster, score: 8.1 },
+    { id: 'db-1004', title: '推荐剧集', type: 'tv', poster },
+  ]
+  files.set('meta-store', JSON.stringify(items.map(item => ({ updatedAt: at, kind: 'movie', item: { ...item, genres: [] } }))))
+  files.set('home-v1', JSON.stringify({ version: 1, at, lists: {
+    tv: ['db-1004'], movies: [work], variety: [], anime: [], doc: [], tvRank: ['db-1004'], movieRank: [work], animeRank: ['db-1002', 'db-1003'],
+  } }))
+  await page.goto(origin + '/#/')
+  for (const size of [landscape, { width: 686, height: 1143 }, landscape]) {
+    await page.setViewportSize(size)
+    const wide = size.width > size.height
+    const score = page.locator(wide ? '.m-hero-side__score' : '.rank__score')
+    await expect(score).toHaveText('8.1')
+    await expect(score).toBeInViewport({ ratio: 1 })
+    await expect(page.getByText('动漫榜', { exact: true })).toHaveCount(1)
+    if (wide) await expect(page.locator('.m-hero-side__head a')).toBeInViewport({ ratio: 1 })
+    expect(await page.evaluate(() => Math.abs(document.documentElement.scrollWidth - visualViewport!.width))).toBeLessThan(1)
+  }
+})
+
 test('tablet channels keep filters aligned and the selection visible across rotation', async ({ page, browserName }) => {
   await page.setViewportSize({ width: 1180, height: 820 })
   await mobileFixture(page, browserName === 'webkit' ? 'ipados' : 'android')
@@ -3771,6 +3853,40 @@ test('tablet channels keep filters aligned and the selection visible across rota
   await expect.poll(async () => (await first.boundingBox())!.y).toBeLessThan(gridTop - 100)
   await page.getByRole('button', { name: extra.showFilters }).tap()
   await expect.poll(async () => (await first.boundingBox())!.y).toBeCloseTo(gridTop, 0)
+})
+
+test('Android tablet keyboard leaves search and the focused route address above the IME', async ({ page, browserName }) => {
+  test.skip(browserName !== 'chromium')
+  await page.setViewportSize({ width: 1143, height: 686 })
+  await mobileFixture(page, 'android')
+  await page.goto(origin + '/#/settings')
+  await expect(page.locator('.tablet-topbar__title')).toHaveText('设置')
+  const keyboard = (height: number) => page.evaluate(inset => {
+    const style = document.documentElement.style
+    style.setProperty('--android-sat', '24px')
+    style.setProperty('--android-sab', '33px')
+    style.setProperty('--android-ime', inset + 'px')
+  }, height)
+  await keyboard(0)
+  const search = page.locator('.field__input')
+  await search.tap()
+  await expect(page.locator('.hotlist__item').last()).toBeVisible()
+  await keyboard(373)
+  const panel = page.locator('.search__panel')
+  await expect.poll(() => panel.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThan(313)
+  await keyboard(0)
+  await search.press('Escape')
+  await page.getByRole('button', { name: extra.routeManage, exact: true }).tap()
+  await page.getByRole('button', { name: extra.customRouteAdd, exact: true }).tap()
+  const address = page.locator('.route-settings__add textarea')
+  await address.tap()
+  await keyboard(373)
+  await expect(address).toBeFocused()
+  await expect(address).toBeInViewport({ ratio: 1 })
+  await expect.poll(() => address.evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThan(313)
+  await expect(page.locator('.route-settings__add button[type=submit]')).toBeInViewport({ ratio: 1 })
+  await keyboard(0)
+  await expect(page.locator('.route-settings__add input')).toBeInViewport({ ratio: 1 })
 })
 
 test('tablet search shares the category row and suggestions stay tappable', async ({ page }) => {

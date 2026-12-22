@@ -63,6 +63,11 @@
   }
 
   /* ── Tablet (iPad / Android Tablet) ── */
+  :root[data-mobile][data-form-factor='tablet'] {
+    /* The keyboard covers the navigation bar on edge-to-edge Android windows. */
+    --panel-bottom: max(var(--sab), var(--android-ime, 0px));
+  }
+
   .app[data-mobile][data-form-factor='tablet'] {
     --tablet-rail-w: calc(80px + var(--sal));
     --bar-h: calc(64px + var(--sat));
@@ -99,6 +104,21 @@
     .app[data-mobile][data-form-factor='tablet'] {
       --cols-poster: 8;
       --cols-wide: 5;
+    }
+  }
+
+  /* Keep the WebView at native scale across rotation on compact tablets. */
+  @media (max-width: 720px), (max-height: 720px) {
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] {
+      --tablet-rail-w: calc(76px + var(--sal));
+      --bar-h: calc(60px + var(--sat));
+      --gutter: clamp(24px, 3.2vw, 36px);
+      --gap: 16px;
+      --shelf-gap: 28px;
+      --fs-16: 15px;
+      --fs-18: 17px;
+      --fs-20: 19px;
+      --fs-display-2: 30px;
     }
   }
 
@@ -491,7 +511,7 @@
 
   .app[data-mobile][data-form-factor='tablet'] .tablet-topbar__title {
     flex: 1;
-    font-size: 20px;
+    font-size: var(--fs-20);
     font-weight: var(--fw-bold);
     white-space: nowrap;
   }
@@ -514,7 +534,7 @@
     min-width: 48px;
     height: 100%;
     padding-inline: 8px;
-    font-size: clamp(15px, 1.6vw, 18px);
+    font-size: clamp(15px, 1.6vw, var(--fs-18));
     font-weight: var(--fw-medium);
     color: var(--c-text-2);
     place-items: center;
@@ -537,6 +557,7 @@
 
   .app[data-mobile][data-form-factor='tablet'] .topbar .search__panel {
     width: min(420px, calc(100vw - var(--tablet-rail-w) - var(--gutter) * 2));
+    max-height: min(560px, calc(100vh - var(--bar-h) - max(var(--sp-8), var(--panel-bottom) + 12px)));
   }
 
   /* ── Phone Sticky Topbar (Search Row + Channel Tabs Row) ── */
@@ -1093,6 +1114,7 @@
     }
 
     .app[data-mobile][data-form-factor='tablet'] .m-hero-side__head .text-btn {
+      min-width: 44px;
       font-size: var(--fs-13);
       font-weight: var(--fw-medium);
       color: var(--c-text-2);
@@ -1108,7 +1130,7 @@
 
     .app[data-mobile][data-form-factor='tablet'] .m-hero-side__item {
       display: grid;
-      grid-template-columns: 18px 24px minmax(0, 1fr) auto;
+      grid-template-columns: 18px 24px minmax(0, 1fr) max-content;
       gap: 8px;
       align-items: center;
       min-height: 46px;
@@ -1205,6 +1227,68 @@
 
   .app[data-mobile][data-form-factor='tablet'] .rank {
     grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    row-gap: var(--shelf-gap);
+  }
+
+  /* Fit all three boards in the content area when the hero has no sidebar. */
+  @media (max-width: 900px) {
+    .app[data-mobile][data-form-factor='tablet'] .rank {
+      grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+      column-gap: 14px;
+    }
+
+    .app[data-mobile][data-form-factor='tablet'] .rank__item {
+      grid-template-columns: 16px 28px minmax(0, 1fr) max-content;
+      gap: 6px;
+      padding: 7px 0;
+      margin-inline: 0;
+    }
+
+    .app[data-mobile][data-form-factor='tablet'] .rank__title {
+      margin-bottom: 6px;
+      font-size: var(--fs-18);
+    }
+
+    .app[data-mobile][data-form-factor='tablet'] :is(.rank__num, .rank__name) {
+      font-size: var(--fs-14);
+    }
+
+    .app[data-mobile][data-form-factor='tablet'] :is(.rank__sub, .rank__score) {
+      font-size: var(--fs-12);
+    }
+  }
+
+  @media (max-width: 720px), (max-height: 720px) {
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .tablet-rail__item {
+      min-height: 56px;
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .tablet-rail__item .icon {
+      --icon: 22px;
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .m-hero {
+      --hero-pad: 22px;
+      --hero-play: 46px;
+      --fs-display-1: clamp(25px, 2.85vw, 34px);
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .m-hero__card,
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .m-hero.skel {
+      max-height: 320px;
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .m-hero-side {
+      padding-block: var(--sp-1);
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .m-hero-side__item {
+      min-height: 44px;
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .shelf--wide {
+      --card-w: 246px;
+    }
   }
 
   /* ── Phone Tabbed Rank Board ── */
@@ -1621,6 +1705,15 @@
 }
 
 @layer pages {
+  :root[data-mobile][data-form-factor='tablet'] :is(.route-settings__viewport, .cloud-drives__credential-viewport) {
+    grid-template-rows: minmax(0, 1fr);
+    padding: max(16px, var(--sat)) max(16px, var(--sar)) max(16px, var(--sab), var(--android-ime, 0px) + 12px) max(16px, var(--sal));
+  }
+
+  :root[data-mobile][data-form-factor='tablet'] .route-settings__add textarea.route-settings__input {
+    max-height: max(80px, (100vh - var(--panel-bottom) - var(--sat)) / 3);
+  }
+
   :root[data-mobile] .route-settings__header {
     gap: var(--sp-2);
     padding: 10px var(--sp-2) 10px var(--sp-5);
@@ -1739,6 +1832,10 @@
     flex-wrap: wrap;
     gap: var(--sp-2);
     align-items: center;
+  }
+
+  .app[data-mobile][data-form-factor='tablet'] .page__head--person .page__kicker {
+    display: none;
   }
 
   .app[data-mobile][data-form-factor='tablet'] .page__title,
@@ -3037,8 +3134,7 @@
     right: max(24px, var(--sar));
     bottom: auto;
     width: min(360px, calc(100vw - 48px));
-    max-height: calc(100vh - 48px - var(--sat) - var(--sab));
-    max-height: calc(100svh - 48px - var(--sat) - var(--sab));
+    max-height: calc(100% - max(24px, var(--sat)) - 16px - var(--panel-bottom));
   }
 
   .app[data-mobile][data-form-factor='tablet'] .danmu-sheet__scrim {
@@ -3188,6 +3284,39 @@
 
     .app[data-mobile][data-form-factor='tablet'] .mobile-watch__body .cast__role {
       font-size: 11px;
+    }
+  }
+
+  @media (max-width: 720px), (max-height: 720px) {
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .filters__toolbar {
+      margin-block: 6px 8px;
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .settings__body .setrow {
+      min-height: 56px;
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .mobile-watch__body .section {
+      margin-block: 18px;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .mobile-watch__body .cast {
+      display: grid;
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+      gap: 16px 8px;
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .mobile-watch__body .cast__item {
+      grid-template-columns: minmax(0, 1fr);
+      width: 100%;
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='tablet'] .mobile-watch__body .cast__avatar {
+      width: 56px;
+      height: 56px;
+      margin-bottom: 8px;
     }
   }
 
@@ -3531,6 +3660,11 @@
 
   .app[data-mobile] .player__bottom {
     padding: 0 max(var(--sp-3), var(--sar)) max(var(--sp-3), var(--sab)) max(var(--sp-3), var(--sal));
+  }
+
+  .app[data-mobile] .player:not([data-mini]) .player__fullscreen {
+    flex: none;
+    order: 2;
   }
 
   .app[data-mobile] .player[data-error] {

@@ -374,13 +374,14 @@ final class LocalProxyServer {
       handleGetPlaylist(req, on: connection)
       return
     }
-    if req.path.hasPrefix("/__panda/seg/") && req.method == "GET" {
+    if req.path.hasPrefix("/__panda/seg/"), req.method == "GET" || req.method == "HEAD" {
       let tokenPart = String(req.path.dropFirst("/__panda/seg/".count))
       guard tokenPart == sessionSecret else {
-        sendResponse(connection, status: 401, headers: ["Content-Type": "text/plain"], body: Data("Unauthorized".utf8))
+        sendResponse(connection, status: 401, headers: ["Content-Type": "text/plain"], body: Data("Unauthorized".utf8), headOnly: req.method == "HEAD")
         return
       }
-      handleSegmentProxy(req, on: connection)
+      let isMP4 = req.queryItems["format"] == "mp4"
+      handleSegmentProxy(req, on: connection, streaming: isMP4 || req.method == "HEAD", mediaType: isMP4 ? "video/mp4" : nil)
       return
     }
     if req.path.hasPrefix("/__panda/storage/") {
@@ -918,14 +919,14 @@ final class LocalProxyServer {
     }
   }
 
-  private func handleSegmentProxy(_ req: ParsedHTTPRequest, on connection: NWConnection, streaming: Bool = false, mediaType: String? = nil) {
+  private func handleSegmentProxy(_ req: ParsedHTTPRequest, on connection: NWConnection, streaming: Bool, mediaType: String?) {
     guard let encoded = req.queryItems["u"],
           let rawUrl = Self.decodeBase64Url(encoded),
           let url = URL(string: rawUrl),
           let scheme = url.scheme?.lowercased(),
           scheme == "http" || scheme == "https"
     else {
-      sendResponse(connection, status: 400, headers: ["Content-Type": "text/plain"], body: Data("Invalid segment URL".utf8))
+      sendResponse(connection, status: 400, headers: ["Content-Type": "text/plain"], body: Data("Invalid segment URL".utf8), headOnly: req.method == "HEAD")
       return
     }
 
@@ -1015,7 +1016,12 @@ final class LocalProxyServer {
           throw URLError(.badServerResponse)
         }
         var headers = corsHeaders()
-        headers["Content-Type"] = mediaType ?? type
+        // A signed MP4 URL can lack both an extension and a useful MIME type.
+        // Only fill in a missing/generic type on a successful media response.
+        let mime = type.split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces).lowercased()
+        let generic = mime == "application/octet-stream" || mime == "binary/octet-stream"
+        let success = response.statusCode == 200 || response.statusCode == 206
+        headers["Content-Type"] = success && generic ? (mediaType ?? type) : type
         headers["Content-Range"] = response.value(forHTTPHeaderField: "Content-Range")
         headers["Accept-Ranges"] = response.value(forHTTPHeaderField: "Accept-Ranges")
         headers["Cache-Control"] = "no-store"
@@ -1033,6 +1039,9 @@ final class LocalProxyServer {
           headers["Content-Length"] = String(remaining)
         } else if length >= 0 && identity {
           headers["Content-Length"] = String(length)
+        }
+        if range != nil || (response.statusCode == 206 && headers["Content-Range"] != nil) {
+          headers["Accept-Ranges"] = "bytes"
         }
         started = true
         try await sendChunk(Self.responseHeader(status: range == nil ? response.statusCode : 206, headers: headers), on: connection)
@@ -1057,8 +1066,12 @@ final class LocalProxyServer {
         if !chunk.isEmpty { try await sendChunk(chunk, on: connection) }
         finishStream(on: connection)
       } catch {
-        if started { connection.cancel() }
-        else { sendResponse(connection, status: 502, headers: corsHeaders(), body: Data("Upstream segment error".utf8)) }
+        if started {
+          connection.cancel()
+        } else {
+          sendResponse(connection, status: 502, headers: corsHeaders(),
+            body: Data("Upstream segment error".utf8), headOnly: request.httpMethod == "HEAD")
+        }
       }
     }
   }
@@ -1162,7 +1175,7 @@ final class LocalProxyServer {
   private func corsHeaders() -> [String: String] {
     [
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, X-Panda-Token, Range",
     ]
   }

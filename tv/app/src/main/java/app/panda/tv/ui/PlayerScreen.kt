@@ -764,6 +764,9 @@ class PlayerScreen(
 
             override fun onRenderedFirstFrame() {
                 if (!isCurrentMedia()) return
+                if (!sourceStarted) playbackData?.lineKey?.let { line ->
+                    nav.app.playback.confirmPlayback(itemId, episode, line, mediaItem?.episodeKey(episode))
+                }
                 videoShutter.visibility = View.GONE
                 sourceStarted = true
                 startedPlayback = true
@@ -935,7 +938,7 @@ class PlayerScreen(
             upNextCancelled = false
         }
         errorBox.visibility = View.GONE
-        showOverlay()
+        if (!retry || userRetry) showOverlay()
         if (!keepPlaying) {
             sourceStarted = false
             showBuffering(true)
@@ -966,6 +969,7 @@ class PlayerScreen(
                             val message = error.message.orEmpty()
                             val finalAnswer = message in listOf(
                                 Copy.Extra.SOURCE_UNAVAILABLE, Copy.Extra.NO_ENABLED_ROUTES, Copy.Extra.PLUGIN_APPROVAL_REQUIRED,
+                                Copy.Extra.DRPY_ACCESS_DENIED, Copy.Extra.DRPY_MISSING_DETAIL,
                                 Copy.Extra.NO_EPISODE, Copy.Extra.NOT_FOUND, Copy.Extra.INVALID_INPUT,
                                 Copy.Extra.UNSUPPORTED_PLAYBACK, Copy.Extra.LINES_EXHAUSTED,
                             )
@@ -1146,8 +1150,10 @@ class PlayerScreen(
         retainCurrent: Boolean = false,
     ): Boolean {
         if (destroyed) return false
+        val failed = playbackData
+        val reconnect = !retainCurrent && (sourceStarted || failed?.drpy == true) && failed?.candidateId !in failedCandidates
         if (retainCurrent) {
-            if (playSources?.manual == true || loadJob?.isActive == true || failedCandidates.isNotEmpty()) return false
+            if (failed?.drpy == true || playSources?.manual == true || loadJob?.isActive == true || failedCandidates.isNotEmpty()) return false
             val now = System.currentTimeMillis()
             val budget = nav.app.ruleCalibration?.budget
             val allowed = budget?.let { SwitchBudgetRules.evaluateSwitch(switchEvents, now, it).allowed } ?: (switchEvents.size < 2)
@@ -1167,13 +1173,16 @@ class PlayerScreen(
         if (p != null && p.duration > 0L) resumeAtSec = p.currentPosition.coerceAtLeast(0L) / 1000.0
         if (!retainCurrent) p?.pause()
         Log.i("PandaTV", "[recovery] episode=$episode source=${playbackData?.sourceKey} reason=${cause.message?.take(100)} preventive=$retainCurrent")
-        showOsd(TvIcon.REFRESH, Copy.Extra.RESTORING_SOURCE)
         loadAndStart(
             retry = true,
             fromSource = null,
             retryFailureKind = if (retainCurrent) null else playbackFailureKind(sourceStarted),
             retainCurrent = retainCurrent,
-            rejectedCandidates = if (retainCurrent) emptySet() else failedCandidates.toSet(),
+            rejectedCandidates = when {
+                retainCurrent -> emptySet()
+                reconnect -> failedCandidates.filterNot { it == failed?.candidateId }.toSet()
+                else -> failedCandidates.toSet()
+            },
         )
         return true
     }
@@ -1246,9 +1255,10 @@ class PlayerScreen(
             return
         }
         bufferingJob = scope.launch {
-            if (sourceStarted) delay(250)
+            val resuming = videoShutter.visibility == View.GONE && failedCandidates.isNotEmpty()
+            if (resuming) delay(1_000) else if (sourceStarted) delay(250)
             if (!destroyed && screenShown && errorBox.visibility != View.VISIBLE) {
-                bufferingText.text = if (sourceStarted) Copy.Player.BUFFERING else Copy.Player.PREPARING
+                bufferingText.text = if (sourceStarted || resuming) Copy.Player.BUFFERING else Copy.Player.PREPARING
                 bufferingCard.visibility = View.VISIBLE
             }
         }

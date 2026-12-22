@@ -1,148 +1,127 @@
 import { describe, expect, it } from 'vitest'
-import { DanmuLaneScheduler, installDanmuLaneGuard, type DanmuLaneComment, type LaneGuardBullet } from '../src/renderer/danmu-lanes'
+import { installDanmuLaneGuard, mobileDanmuTimeline, type LaneGuardBullet } from '../src/renderer/danmu-lanes'
+import { buildMobileDanmuComments } from '../src/renderer/danmu-mobile'
 
-const measure = (text: string, fontSize: number) => text.length * fontSize
+function player(lanes: number, fixedTimes: number[] = []) {
+  const rows = Array.from({ length: lanes }, () => ({
+    queue: { scroll: [] as LaneGuardBullet[], top: [] as LaneGuardBullet[], bottom: [] as LaneGuardBullet[] },
+    operating: { scroll: false, top: false, bottom: false },
+    bookId: {},
+  }))
+  const video = { currentTime: 0, playbackRate: 1 }
+  const channel = {
+    channels: rows,
+    channelHeight: 28,
+    containerPos: { left: 16, right: 701, width: 685 },
+    direction: 'r2l',
+    danmu: { player: video },
+    addBullet: (_bullet: LaneGuardBullet) => ({ result: false, message: 'original' }),
+  }
+  const uninstall = installDanmuLaneGuard({ main: { channel } }, () => fixedTimes)
+  return { rows, video, channel, uninstall }
+}
 
-function comment(id: string, at: number, mode: DanmuLaneComment['mode'], duration = 4000, txt = '顶部'): DanmuLaneComment {
-  return { id, at, mode, duration, txt }
+function bullet(id: string, mode: LaneGuardBullet['mode'] = 'scroll', right = 701): LaneGuardBullet {
+  const element = { setAttribute() {}, getBoundingClientRect: () => ({ right }) }
+  return {
+    id, mode, height: 24, random: 0, moveV: 100, el: element as unknown as HTMLElement,
+    options: { duration: mode === 'scroll' ? 8500 : 4000 },
+    updateOffset(value: number) { this.random = value },
+  }
 }
 
 describe('mobile danmu fixed/scroll lane guard', () => {
-  it('allows either fixed mode in a two-lane portrait player while keeping a lane free', () => {
-    const scheduler = new DanmuLaneScheduler()
-    scheduler.configure({ laneCount: 2, fontSize: 14, containerWidth: 320 }, [
-      comment('bottom', 0, 'bottom'), comment('busy', 100, 'top'), comment('top', 5000, 'top'),
-    ], measure)
-    expect(scheduler.fixedLane('bottom')).toBe(1)
-    expect(scheduler.fixedLane('busy')).toBeUndefined()
-    expect(scheduler.fixedLane('top')).toBe(0)
+  it('keeps scrolls during bursts of fixed comments and starts fresh after a seek', () => {
+    const pool = buildMobileDanmuComments([
+      [0, 5, 0xffffff, 'first'], [0.5, 4, 0xffffff, 'second'], [1, 5, 0xffffff, 'third'],
+      [1, 1, 0xffffff, 'scroll'], [4, 4, 0xffffff, 'fourth'],
+    ], { fontSize: 20, area: 0.5, speed: 1, opacity: 1 }, 20)
+    const initial = mobileDanmuTimeline(pool, 0, 7)
+    expect(initial.fixedTimes).toEqual([0, 4000])
+    expect(initial.comments.map(item => item.txt)).toEqual(['first', 'scroll', 'fourth'])
+    initial.comments[1]!.attached_ = true
+    const seeked = mobileDanmuTimeline(pool, 500, 7)
+    expect(seeked.comments.map(item => item.txt)).toEqual(['second', 'scroll'])
+    expect(seeked.comments.every(item => !item.attached_)).toBe(true)
+    expect(mobileDanmuTimeline(pool, 0, 1).comments.map(item => item.txt)).toEqual(['scroll'])
   })
 
-  it('reserves non-overlapping top and bottom lanes for fixed comments', () => {
-    const scheduler = new DanmuLaneScheduler()
-    scheduler.configure({ laneCount: 6, fontSize: 20, containerWidth: 685 }, [
-      comment('a', 0, 'top'),
-      comment('b', 100, 'top'),
-      comment('bottom-1', 150, 'bottom'),
-      comment('c', 200, 'top'),
-      comment('d', 4_500, 'top'),
-    ], measure)
-    expect(scheduler.fixedLane('a')).toBe(0)
-    expect(scheduler.fixedLane('b')).toBe(1)
-    // Bottom comments only use the bottom half of danmu.js channels (lanes 4..5 of 6).
-    expect(scheduler.fixedLane('bottom-1')).toBe(4)
-    // At most three lanes stay reserved so scrolling comments keep the rest.
-    expect(scheduler.fixedLane('c')).toBeUndefined()
-    expect(scheduler.fixedLane('d')).toBe(0)
+  it.each(['top', 'bottom'] as const)('puts a %s comment directly below scrolling text on a sparse tablet', mode => {
+    const { channel, rows } = player(7, [0])
+    const fixed = bullet('fixed', mode)
+    const scroll = bullet('scroll')
+    expect(channel.addBullet(fixed).result).toBe(fixed)
+    expect(channel.addBullet(scroll).result).toBe(scroll)
+    expect(scroll.top).toBe(0)
+    expect(fixed.top).toBe(28)
+    expect(channel.addBullet(bullet('duplicate', 'bottom')).result).toBe(false)
+    expect(channel.addBullet(bullet('overflow')).result).toBe(false)
+    rows[1]!.queue.top = []
+    const next = bullet('next')
+    expect(channel.addBullet(next).result).toBe(next)
+    expect(next.top).toBe(28)
   })
 
-  it('keeps most lanes free when fixed comments are dense and drops fixed comments on one-lane players', () => {
-    const dense = Array.from({ length: 4 }, (_, index) => comment(`top-${index}`, index * 100, 'top'))
-    const four = new DanmuLaneScheduler()
-    four.configure({ laneCount: 4, fontSize: 20, containerWidth: 685 }, dense, measure)
-    expect(four.fixedLane('top-0')).toBe(0)
-    expect(four.fixedLane('top-1')).toBeUndefined()
-    expect(four.fixedLane('top-2')).toBeUndefined()
-    const single = new DanmuLaneScheduler()
-    single.configure({ laneCount: 1, fontSize: 20, containerWidth: 685 }, dense, measure)
-    expect(single.fixedLane('top-0')).toBeUndefined()
-  })
-
-  it('reuses a fixed lane once the previous fixed comment has finished', () => {
-    const scheduler = new DanmuLaneScheduler()
-    scheduler.configure({ laneCount: 2, fontSize: 20, containerWidth: 685 }, [
-      comment('first', 0, 'top'),
-      comment('second', 4_600, 'top'),
-    ], measure)
-    expect(scheduler.fixedLane('first')).toBe(0)
-    expect(scheduler.fixedLane('second')).toBe(0)
-  })
-
-  it('blocks scrolling comments only while their crossing interval meets a fixed comment', () => {
-    const scheduler = new DanmuLaneScheduler()
-    scheduler.configure({ laneCount: 3, fontSize: 20, containerWidth: 685 }, [
-      comment('fixed', 10_000, 'top', 4000, '顶'),
-    ], measure)
-    expect(scheduler.fixedLane('fixed')).toBe(0)
-    const bullet = { bulletWidth: 100, random: 0, moveV: (685 + 100) / 8_500 * 1000 }
-    // Crosses the centered fixed band around 3.46s..5.04s after launch.
-    expect(scheduler.scrollConflict(0, bullet, 0, 1, 685)).toBe(false)
-    expect(scheduler.scrollConflict(0, bullet, 7_000, 1, 685)).toBe(true)
-    expect(scheduler.scrollConflict(0, bullet, 12_000, 1, 685)).toBe(false)
-    // Lane 1 has no fixed reservation.
-    expect(scheduler.scrollConflict(1, bullet, 7_000, 1, 685)).toBe(false)
-  })
-
-  it('accounts for currently visible fixed comments and playback rate', () => {
-    const scheduler = new DanmuLaneScheduler()
-    scheduler.configure({ laneCount: 3, fontSize: 20, containerWidth: 685 }, [], measure)
-    const bullet = { bulletWidth: 100, random: 0, moveV: (685 + 100) / 8_500 * 1000 }
-    expect(scheduler.scrollConflict(0, bullet, 0, 1, 685, [{ width: 100, remainingWallMs: 4_000 }])).toBe(true)
-    expect(scheduler.scrollConflict(0, bullet, 0, 1, 685, [{ width: 100, remainingWallMs: 3_000 }])).toBe(false)
-    const fast = { ...bullet, moveV: bullet.moveV * 2 }
-    expect(scheduler.scrollConflict(0, fast, 0, 2, 685, [{ width: 100, remainingWallMs: 2_500 }])).toBe(true)
-  })
-
-  it('patches danmu.js channel.addBullet to route scroll comments around reserved fixed lanes', () => {
-    const scheduler = new DanmuLaneScheduler()
-    scheduler.configure({ laneCount: 3, fontSize: 20, containerWidth: 685 }, [
-      comment('fixed', 0, 'top'),
-      comment('scroll-a', 0, 'scroll'),
-      comment('scroll-b', 5_000, 'scroll'),
-    ], measure)
-    const rows = Array.from({ length: 3 }, (_, id) => ({
-      id,
-      queue: { scroll: [] as LaneGuardBullet[], top: [] as LaneGuardBullet[], bottom: [] as LaneGuardBullet[] },
-      operating: { scroll: false, top: false, bottom: false },
-      bookId: {},
-    }))
-    const player = { currentTime: 0, playbackRate: 1 } as HTMLVideoElement
-    const channel = {
-      channels: rows,
-      channelHeight: 28,
-      containerWidth: 685,
-      containerHeight: 84,
-      containerPos: { left: 0, right: 685, top: 0, bottom: 84, width: 685, height: 84 } as DOMRect,
-      direction: 'r2l',
-      danmu: { config: { area: { start: 0 }, bOffset: 0 }, player },
-      addBullet: (_bullet?: LaneGuardBullet) => ({ result: false, message: 'original' }),
+  it('fills a seven-row tablet from the top and leaves just the last lane for an imminent fixed comment', () => {
+    const { channel, video } = player(7, [1000, 5500, 10500])
+    for (let i = 0; i < 6; i++) {
+      const scroll = bullet('scroll-' + i)
+      expect(channel.addBullet(scroll).result).toBe(scroll)
+      expect(scroll.channel_id).toEqual([i, 1])
     }
-    const engine = { main: { channel } }
-    const uninstall = installDanmuLaneGuard(engine, scheduler)
+    expect(channel.addBullet(bullet('overflow')).result).toBe(false)
+    video.currentTime = 1
+    const fixed = bullet('fixed', 'top')
+    expect(channel.addBullet(fixed).result).toBe(fixed)
+    expect(fixed.channel_id).toEqual([6, 1])
+  })
 
-    const makeBullet = (id: string, mode: LaneGuardBullet['mode']): LaneGuardBullet => {
-      const element = { setAttribute() {}, getBoundingClientRect: () => ({ right: 0, left: 0 }) }
-      return {
-        id, mode, width: 100, height: 24, random: 0, moveV: (685 + 100) / 8_500 * 1000,
-        duration: 8_500, el: element as unknown as HTMLElement,
-        updateOffset(value: number) { this.random = value; return value },
-      }
-    }
+  it('reuses upper lanes horizontally, leaving space for faster comments to pass without catching up', () => {
+    const { channel } = player(7)
+    channel.addBullet(bullet('first', 'scroll', 615))
+    const fast = bullet('fast')
+    fast.moveV = 150
+    expect(channel.addBullet(fast).result).toBe(fast)
+    expect(fast.top).toBe(0)
+    expect(685 + fast.random - (615 - 16) / 100 * fast.moveV).toBeGreaterThanOrEqual(14)
+    const fixed = bullet('fixed', 'top')
+    channel.addBullet(fixed)
+    expect(fixed.top).toBe(28)
+  })
 
-    // A near-future fixed comment reserves lane 0; the scroll comment takes lane 1.
-    const fixed = makeBullet('fixed', 'top')
-    const first = channel.addBullet(fixed)
-    expect(first.result).toBe(fixed)
-    expect(fixed.channel_id).toEqual([0, 1])
-    const secondFixed = makeBullet('fixed', 'top')
-    expect(channel.addBullet(secondFixed).result).toBe(false)
+  it('keeps the fixed comment below the last busy scroll even when an earlier row opens up', () => {
+    const { channel, rows } = player(7)
+    channel.addBullet(bullet('first', 'scroll', 698))
+    channel.addBullet(bullet('second'))
+    rows[0]!.queue.scroll = []
+    const fixed = bullet('fixed', 'top')
+    channel.addBullet(fixed)
+    expect(fixed.top).toBe(56)
+    const next = bullet('next')
+    channel.addBullet(next)
+    expect(next.top).toBe(0)
+  })
 
-    const scroll = makeBullet('scroll-a', 'scroll')
-    const placed = channel.addBullet(scroll)
-    expect(placed.result).toBe(scroll)
-    expect(scroll.channel_id).toEqual([1, 1])
-    expect(scroll.top).toBe(28)
-    expect(rows[0]!.queue.scroll).toEqual([])
-    expect(rows[1]!.queue.scroll).toEqual([scroll])
+  it('releases the last row outside fixed windows and respects the configured scroll duration at 2x', () => {
+    const { channel, video } = player(2, [10000])
+    video.playbackRate = 2
+    video.currentTime = 2
+    channel.addBullet(bullet('first'))
+    expect(channel.addBullet(bullet('crosses')).result).toBe(false)
+    const short = bullet('short')
+    short.options.duration = 6000
+    expect(channel.addBullet(short).result).toBe(short)
+    expect(short.top).toBe(28)
+  })
 
-    // Later, once the fixed comment has ended, the lane is available again; simulate expiry.
-    rows[0]!.queue.top = []
-    player.currentTime = 9
-    const later = makeBullet('scroll-b', 'scroll')
-    // Lane 0 now only conflicts through its past reservation, which has finished.
-    const result = channel.addBullet(later)
-    expect(result.result).toBe(later)
-    expect(later.channel_id).toEqual([0, 1])
+  it('keeps scrolling available on a one-row phone and restores the engine on teardown', () => {
+    const { channel, uninstall } = player(1, [0])
+    expect(channel.addBullet(bullet('fixed', 'top')).result).toBe(false)
+    const scroll = bullet('scroll')
+    expect(channel.addBullet(scroll).result).toBe(scroll)
+    expect(scroll.top).toBe(0)
+    expect(channel.addBullet(scroll).result).toBe(false)
     uninstall()
+    expect(channel.addBullet(bullet('later')).message).toBe('original')
   })
 })

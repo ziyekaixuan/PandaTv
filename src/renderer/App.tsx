@@ -428,6 +428,33 @@ function AppContent() {
       delete root.dataset.bottomNav
     }
   }, [mobile, formFactor, showBottomNav])
+  useEffect(() => {
+    if (platform !== 'android' || formFactor !== 'tablet') return
+    // Edge-to-edge WebViews can keep the same viewport when the keyboard opens.
+    // Observe only the panel being edited, including dialogs rendered in a portal.
+    const observer = new ResizeObserver(([{ target }]) => {
+      const input = document.activeElement
+      if (!input || !target.contains(input)) return
+      const bounds = target.getBoundingClientRect()
+      const field = input.closest('label') ?? input
+      const rect = field.getBoundingClientRect()
+      if (rect.top < bounds.top || rect.bottom > bounds.bottom) field.scrollIntoView({ block: 'start' })
+    })
+    const track = () => {
+      const input = document.activeElement
+      if (!input?.matches('.route-settings__input, .danmu-pop__input')) return
+      const panel = input.closest('.route-settings__body, .cloud-drives__credential-dialog, .danmu-pop')
+      if (panel) observer.observe(panel)
+    }
+    const stop = () => observer.disconnect()
+    document.addEventListener('focusin', track)
+    document.addEventListener('focusout', stop)
+    return () => {
+      stop()
+      document.removeEventListener('focusin', track)
+      document.removeEventListener('focusout', stop)
+    }
+  }, [platform, formFactor])
   let page: ReactNode
   if (user.error) page = <RecoveryPage error={user.error} />
   else if (!user.ready) page = <main className="page"><Spinner /></main>

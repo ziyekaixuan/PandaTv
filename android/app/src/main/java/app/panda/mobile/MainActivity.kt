@@ -112,6 +112,7 @@ class MainActivity : Activity() {
             val bottom = bars.bottom / density
             val left = bars.left / density
             val right = bars.right / density
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom / density
             val insetsCss = String.format(
                 Locale.US,
                 "if(document.documentElement){" +
@@ -119,11 +120,13 @@ class MainActivity : Activity() {
                     "document.documentElement.style.setProperty('--android-sab','%.1fpx');" +
                     "document.documentElement.style.setProperty('--android-sal','%.1fpx');" +
                     "document.documentElement.style.setProperty('--android-sar','%.1fpx');" +
+                    "document.documentElement.style.setProperty('--android-ime','%.1fpx');" +
                     "}",
                 top,
                 bottom,
                 left,
                 right,
+                ime,
             )
             if (insetsCss != lastInsetsCss) {
                 lastInsetsCss = insetsCss
@@ -520,11 +523,11 @@ class MainActivity : Activity() {
                     type = "*/*"
                     putExtra(
                         Intent.EXTRA_MIME_TYPES,
-                        arrayOf("application/json", "text/json", "text/plain", "application/octet-stream"),
+                        arrayOf("text/javascript", "application/javascript", "application/x-javascript", "text/plain", "application/octet-stream"),
                     )
                 }
                 return try {
-                    startActivityForResult(Intent.createChooser(picker, "选择 JSON 文件"), FILE_CHOOSER_REQUEST)
+                    startActivityForResult(Intent.createChooser(picker, "选择 JS 文件"), FILE_CHOOSER_REQUEST)
                     true
                 } catch (_: Exception) {
                     fileChooserCallback = null

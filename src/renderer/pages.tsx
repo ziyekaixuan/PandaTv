@@ -173,6 +173,17 @@ export const HomePage = memo(function HomePage() {
   const formFactor = useDeviceLayout(window.panda?.app.platform ?? 'win32')
   const isPhone = formFactor === 'phone'
   const mobile = formFactor !== 'desktop'
+  // Only reserve a board for the carousel while the sidebar is visible.
+  const [showSidebar, setShowSidebar] = useState(false)
+  useLayoutEffect(() => {
+    // Legacy WebViews use a single-column hero in the mobile fallback stylesheet.
+    if (formFactor !== 'tablet' || !CSS.supports('padding', 'max(1px, 2px)')) return
+    const wide = window.matchMedia('(min-width: 901px) and (orientation: landscape)')
+    const update = () => setShowSidebar(wide.matches)
+    update()
+    wide.addEventListener('change', update)
+    return () => wide.removeEventListener('change', update)
+  }, [formFactor])
   // `home()` answers with what it has: the feed of the last read, or the top of a first read.
   // The feed read behind it, and the shelves that follow, arrive here.
   const [newer, setNewer] = useState<HomeFeed>()
@@ -187,7 +198,7 @@ export const HomePage = memo(function HomePage() {
   const hasShelf = data.shelves.some(shelf => shelf.kind !== 'continue' || continuing(state.history).length > 0)
   if (!data.hero.length && !hasShelf) return <main className="page"><EmptyState text={t.channel.empty} /></main>
   const heroIds = new Set(hero.map(entry => entry.id))
-  const sideBoard: RankBoard | undefined = formFactor === 'tablet'
+  const sideBoard: RankBoard | undefined = formFactor === 'tablet' && showSidebar && hero.length > 0
     ? (() => {
       const rank = data.shelves.find(shelf => shelf.kind === 'rank')
       if (rank?.kind === 'rank') {

@@ -287,6 +287,8 @@ async function invokeDataImpl(method: string, args: unknown[], services: Service
         { episodeKey: episodeKey(key), automatic: automatic === true, userRetry: userRetry === true, tryCooledLast: tryCooledLast === true,
           failedCandidates: failedCandidates as string[] | undefined })
     }
+    case 'playback.confirm':
+      return playback.confirmPlayback(id(args[0]), number(args[1]), playbackChoice(args[2]), episodeKey(args[3]))
     case 'playback.acceptSwitch': {
       const selection = args[2]
       if (typeof selection !== 'number' || !Number.isSafeInteger(selection) || selection < 1) return invalid()

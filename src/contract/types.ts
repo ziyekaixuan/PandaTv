@@ -141,6 +141,9 @@ export interface Playback {
   url: string
   /** 选源的稳定标识 */
   sourceKey?: string
+  /** 跨集稳定的站点和线路标识，首帧播出后才用于后续选线。 */
+  lineKey?: string
+  drpy?: boolean
   /** 是否选中了应用的默认线路 */
   builtIn?: boolean
   builtinDrpy?: boolean

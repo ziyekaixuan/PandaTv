@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import type { MediaItem } from '../src/contract/types'
+import { extra } from '../src/copy.extra'
 import { SOURCE_RULES_URL } from '../src/shared/source-rules'
 import { CustomRoutes, parseDrpyRoute, type CustomSource } from '../src/shared/custom-routes'
 import { EpisodeLoginRequiredError, type LocalSpiders } from '../src/shared/local-spiders'
@@ -321,6 +322,51 @@ describe('MobilePlaybackService regressions', () => {
       expect(playback.candidateId).toContain(`/${exact === 'same' ? 'original' : 'adaptation'}.m3u8`)
       if (exact === 'same') expect(mocks.proxyFetch.mock.calls.some(([url]) => String(url).endsWith('/adaptation.m3u8'))).toBe(false)
     }
+  })
+
+  it('retries a temporary DRPY failure on the same flag and lets later episodes use a cooled uploaded script', async () => {
+    const played: string[] = []
+    let searches = 0
+    const spiders: LocalSpiders = { async run(_source, call) {
+      const url = new URL('https://site.example.org/')
+      if (call.action === 'search' && ++searches === 1) throw Error('timeout')
+      if (call.action === 'player') {
+        played.push(call.id)
+        return { url, text: JSON.stringify({ url: 'https://media.example.org/' + call.id + '.mp4', parse: 0 }) }
+      }
+      return { url, text: JSON.stringify({ list: [{ vod_id: 'one', vod_name: show.title, vod_year: show.year, type_name: '电视剧',
+        vod_play_from: '快$$$稳', vod_play_url: '第1集$fast1#第2集$fast2#第3集$fast3$$$第1集$slow1#第2集$slow2' }] }) }
+    } }
+    const routes = new CustomRoutes({ read: () => null, write: () => {} }, async () => { throw Error('Unexpected import') }, spiders)
+    const { routes: [route] } = await routes.add('DRPY', JSON.stringify({ sites: [
+      { key: 'local', name: '本站', type: 3, api: 'assets://panda/drpy.js' },
+    ] }))
+    await routes.setEnabled(route!.id, true)
+    await routes.setEnabled(null, false)
+    let interrupted = true
+    stubFetch(async url => {
+      if (url.includes('fast1')) return new Response(null, { status: 404 })
+      if (url.includes('slow2') && interrupted) {
+        interrupted = false
+        return new Response(null, { status: 503 })
+      }
+      return new Response(mp4Bytes)
+    })
+    const service = trackService({ subject: async () => show, getMetadata: () => ({ aliases: [] }) } as never, routes)
+    const first = await service.playback(show.id, 1)
+    expect(first.drpy).toBe(true)
+    expect(searches).toBe(2)
+    const prefetched = await service.playback(show.id, 2)
+    expect(prefetched.lineKey).not.toBe(first.lineKey)
+    await service.confirmPlayback(show.id, 1, first.lineKey!)
+    const next = await service.playback(show.id, 2)
+    expect(next.lineKey).toBe(first.lineKey)
+    expect(played).toEqual(['fast1', 'slow1', 'fast2', 'slow2', 'slow2'])
+    await expect(service.prepareSwitch(show.id, 2, { quality: '1080P', retry: true, failure: 'stall',
+      failedCandidates: [next.candidateId!, prefetched.candidateId!] })).rejects.toThrow(extra.linesExhausted)
+    expect((await service.health(show.id)).globals[0]?.cooled).toBe(true)
+    expect((await service.playback(show.id, 3)).lineKey).not.toBe(first.lineKey)
+    expect(played.at(-1)).toBe('fast3')
   })
 
   it.each([false, true])('skips mirrors only for the episode requiring site login (other site: %s)', async fallback => {

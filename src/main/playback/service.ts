@@ -23,10 +23,10 @@ import type { SourceHealthStore } from '../health/store'
 import { customLines, needsCustomDetail, readCustomCatalogue, readCustomDetail, resolveCustomEpisode } from '../../shared/custom-catalogue'
 import { headersForTarget } from '../../shared/custom-route-address'
 import { checkRoutePool, customMediaScope, enabledSources, isCustomSource, type RoutePool } from '../../shared/custom-routes'
-import { isBuiltinDrpy } from '../../shared/drpy-manifest'
+import { isBuiltinDrpy, isDrpy } from '../../shared/drpy-manifest'
 import type { PlaybackRouteSource } from '../../shared/playback-routes'
 import { readRoute } from './custom-routes'
-import { EpisodeLoginRequiredError, JS_PLUGIN_CATALOGUE_TIMEOUT_MS, type LocalSpiders } from '../../shared/local-spiders'
+import { drpyCatalogueError, EpisodeLoginRequiredError, JS_PLUGIN_CATALOGUE_TIMEOUT_MS, type LocalSpiders } from '../../shared/local-spiders'
 import { beginPlaybackMetric } from '../../shared/playback-metrics'
 import { episodeCatalogueNumbers, episodeCatalogueReference } from '../../shared/episode-catalogue'
 import { matchesPlaybackLine, playbackLineKey, playbackSourceChoices, playbackSourceKey } from '../../shared/playback-sources'
@@ -46,7 +46,7 @@ interface Candidate {
   run?: number
 }
 interface Cached<T> { value: T; expires: number }
-interface CatalogueResult { items: Candidate[]; defaultRulesError?: Error }
+interface CatalogueResult { items: Candidate[]; catalogueError?: Error }
 interface Catalogue extends CatalogueResult {
   complete?: Promise<CatalogueResult>
   official?: { ready: Promise<void>; waitUntil: number }
@@ -84,7 +84,7 @@ const PICTURE_BYTES = 64 * 1024
 /** How long a choice of source for an episode is reused: the detail page and the previous episode ask ahead. */
 const RESOLVED_MS = 3 * 60_000
 /** Failures that say nothing about the source carrying the episode: worth one more attempt. */
-const TRANSIENT = /网络请求失败|请求已取消|片源响应超时|（5\d\d）|媒体分片不完整|媒体分片为空/
+const TRANSIENT = /网络请求失败|请求已取消|请求超时|片源响应超时|（(?:HTTP )?(?:408|429|5\d\d)）|媒体分片不完整|媒体分片为空|timed out|timeout|connection reset/i
 /** How long a source may keep failing before a search stops waiting on it for a verdict. */
 const SOURCE_GONE_AFTER = 2 * 60000
 // Leave capacity for the last fallback source even when several catalogues are slow.
@@ -92,7 +92,7 @@ const CATALOGUE_CONCURRENCY = 12
 const SEARCH_GRACE_MS = 1_200
 const CONFIRMED_CATALOGUE_GRACE_MS = 300
 const OFFICIAL_CATALOGUE_WAIT_MS = 9_000
-const catalogueLifetime = ({ items, defaultRulesError }: CatalogueResult) => defaultRulesError ? 5_000 : items.length ? 5 * 60_000 : 20_000
+const catalogueLifetime = ({ items, catalogueError }: CatalogueResult) => catalogueError ? 5_000 : items.length ? 5 * 60_000 : 20_000
 
 interface ResolveOptions {
   automatic?: boolean
@@ -241,7 +241,7 @@ export class PlaybackService {
   private readonly failures = new Map<string, { count: number; until: number; since: number }>()
   private readonly selected = new Map<string, string>()
   private readonly selectedLines = new Map<string, string>()
-  private readonly playbackLines = new WeakMap<Playback, string>()
+  private readonly confirmedLines = new Map<string, string>()
   /** Work → the source its viewer asked for; the next episodes start there too. */
   private readonly preferred = new Map<string, string>()
   private readonly preferenceRevisions = new Map<string, number>()
@@ -276,7 +276,7 @@ export class PlaybackService {
     checkRoutePool(pool)
     if (pool.signal === this.sourcePool?.signal) return this.sourcePool
     this.sourcePool = pool
-    for (const cache of [this.cache, this.inflight, this.resolved, this.selected, this.selectedLines, this.winners, this.preferred, this.proposals,
+    for (const cache of [this.cache, this.inflight, this.resolved, this.selected, this.selectedLines, this.confirmedLines, this.winners, this.preferred, this.proposals,
       this.selectionIntents, this.preferenceRevisions, this.manualIntents, this.failures, this.behind]) cache.clear()
     return pool
   }
@@ -314,6 +314,7 @@ export class PlaybackService {
   }
 
   private prefer(work: string, source?: string) {
+    this.confirmedLines.delete(work)
     if (source && !this.preferred.has(work) && this.preferred.size >= 256) {
       const old = this.preferred.keys().next().value!
       this.preferred.delete(old); this.preferenceRevisions.set(old, ++this.revisionClock); this.forgetPrepared(old)
@@ -343,9 +344,9 @@ export class PlaybackService {
       checkRoutePool(pool)
       available = availabilityOf(catalogue.items, Boolean(catalogue.complete))
     }
-    if (!catalogue.items.length) throw new Error(extra.sourceUnavailable)
-    if (catalogue.defaultRulesError && (preferredEpisode !== undefined || episodeKey !== undefined) &&
-      !this.episodeAttempts(catalogue.items, preferredEpisode ?? 1, single, episodeKey).length) throw catalogue.defaultRulesError
+    if (!catalogue.items.length) throw catalogue.catalogueError ?? new Error(extra.sourceUnavailable)
+    if (catalogue.catalogueError && (preferredEpisode !== undefined || episodeKey !== undefined) &&
+      !this.episodeAttempts(catalogue.items, preferredEpisode ?? 1, single, episodeKey).length) throw catalogue.catalogueError
     return available
   }
 
@@ -375,6 +376,7 @@ export class PlaybackService {
     const work = this.workKey(item, hints)
     const single = hints.single ?? item.type === 'movie'
     const catalogue = this.cache.get(work)
+    if (options.userRetry && catalogue?.value.catalogueError && !catalogue.value.items.length) this.cache.delete(work)
     const fresh = catalogue && catalogue.expires > Date.now()
     const identity = options.episodeKey ?? episode
     const cacheIdentity = options.episodeKey ?? (fresh ? this.keyAt(catalogue.value.items, episode, single) : undefined) ?? episode
@@ -383,7 +385,7 @@ export class PlaybackService {
     const known = this.resolved.get(key)
     if ((single || options.episodeKey || fresh) && !propose && !retry && intent === undefined && known && known.expires > Date.now() && this.selectionIntents.get(selectionKey)?.key === key) {
       const selected = this.selected.get(selectionKey)
-      const recheckOfficial = selected && catalogue && !this.preferred.has(item.id) &&
+      const recheckOfficial = selected && catalogue && !this.preferred.has(item.id) && !this.confirmedLines.has(item.id) &&
         pool?.sources.some(isBuiltinDrpy) && !pool.sources.some(source => source.key === selected && isBuiltinDrpy(source)) &&
         this.episodeAttempts(catalogue.value.items, episode, single, options.episodeKey).some(({ source }) => isBuiltinDrpy(source))
       if (!recheckOfficial && (!selected || !this.options.health?.rankFor(selected, item.id).cooled)) {
@@ -401,7 +403,7 @@ export class PlaybackService {
       (intent !== undefined ? this.manualIntents.get(item.id) === intent : this.preferenceRevisions.get(item.id) === revision)
     const select = (candidate: Playback) => {
       if (intent !== undefined) this.prefer(item.id, from)
-      this.select(item.id, identity, candidate.sourceKey!, this.playbackLines.get(candidate))
+      this.select(item.id, identity, candidate.sourceKey!, candidate.lineKey)
     }
     const task = this.choose(item, episode, quality, retry, hints, from, retryFailure, isCurrent, options, pool)
       .then(result => { checkRoutePool(pool); return result }, error => { checkRoutePool(pool); throw error })
@@ -443,6 +445,16 @@ export class PlaybackService {
     return proposal.accept()
   }
 
+  confirmPlayback(work: string, episode: number, line: string, episodeKey?: string) {
+    if (this.preferred.has(work) || this.selectedLines.get(work + ':' + (episodeKey ?? episode)) !== line || this.confirmedLines.get(work) === line) return
+    if (this.confirmedLines.size >= 256) this.confirmedLines.delete(this.confirmedLines.keys().next().value!)
+    this.confirmedLines.set(work, line)
+    // Discard any prefetch that picked a different line before the first decoded frame.
+    this.preferenceRevisions.set(work, ++this.revisionClock)
+    this.trimRevisions()
+    this.forgetPrepared(work)
+  }
+
   private select(work: string, episode: number | string, source: string, line?: string) {
     if (this.selected.size > 512) this.selected.delete(this.selected.keys().next().value!)
     this.selected.set(work + ':' + episode, source)
@@ -472,7 +484,7 @@ export class PlaybackService {
     }
     checkRoutePool(pool)
     if (!attempts.length && this.preferred.has(item.id)) return { list: [], manual: true }
-    if (!attempts.length) throw result.defaultRulesError ?? new Error(extra.noEpisode)
+    if (!attempts.length) throw result.catalogueError ?? new Error(extra.noEpisode)
     const key = episodeKey ?? this.keyAt(result.items, episode, single)
     const current = (key ? this.selected.get(item.id + ':' + key) : undefined) ?? this.selected.get(item.id + ':' + episode)
     const currentLine = (key ? this.selectedLines.get(item.id + ':' + key) : undefined) ?? this.selectedLines.get(item.id + ':' + episode)
@@ -524,14 +536,17 @@ export class PlaybackService {
     const winner = this.winners.get(item.id)
     const single = hints.single ?? item.type === 'movie'
     const asked = options.automatic ? undefined : from ?? this.preferred.get(item.id)
+    const keep = asked || options.automatic || options.userRetry ? undefined
+      : retryFailure && options.failedCandidates ? this.selectedLines.get(selectionKey) : this.confirmedLines.get(item.id)
     const result = await this.candidates(item, hints, pool)
-    if (!asked && result.official) {
+    if (!asked && !keep && result.official) {
       await this.waitForOfficial(result.official, pool)
       checkRoutePool(pool)
     }
     let episodeKey = options.episodeKey ?? this.keyAt(result.items, episode, single)
     let candidates = this.episodeAttempts(result.items, episode, single, episodeKey)
-    while (result.waitForUpdate && (!candidates.length || asked && !candidates.some(attempt => matchesPlaybackLine(attempt, asked)))) {
+    while (result.waitForUpdate && (!candidates.length || asked && !candidates.some(attempt => matchesPlaybackLine(attempt, asked)) ||
+      keep && !result.items.some(item => item.source.key === playbackSourceKey(keep)))) {
       await result.waitForUpdate()
       checkRoutePool(pool)
       episodeKey = options.episodeKey ?? this.keyAt(result.items, episode, single)
@@ -539,7 +554,7 @@ export class PlaybackService {
     }
     let examined = result.items
     checkRoutePool(pool)
-    if (!candidates.length) throw result.defaultRulesError ?? new Error(extra.noEpisode)
+    if (!candidates.length) throw result.catalogueError ?? new Error(extra.noEpisode)
     const healthRanks = new Map(candidates.map(attempt => [
       attempt,
       this.options.health?.rankFor(attempt.source.key, item.id) ?? { cooled: false, rank: 0.5 },
@@ -547,9 +562,9 @@ export class PlaybackService {
     // A line address the player saw fail is not offered again; the rest of the same source's
     // addresses stay eligible.
     const excluded = new Set(retry && !from && !options.userRetry ? options.failedCandidates : undefined)
-    const recovering = excluded.size > 0
+    const recovering = excluded.size > 0 || (retryFailure !== undefined && options.failedCandidates !== undefined)
     const bypassCooldown = (attempt: typeof candidates[number]) =>
-      (asked && matchesPlaybackLine(attempt, asked)) || isBuiltinDrpy(attempt.source)
+      (asked && matchesPlaybackLine(attempt, asked)) || (keep && matchesPlaybackLine(attempt, keep)) || isBuiltinDrpy(attempt.source)
     const attempts = candidates.filter(attempt => !excluded.has(attempt.candidateId) && (bypassCooldown(attempt) || !healthRanks.get(attempt)!.cooled))
     attempts.sort((a, b) => {
       const score = (attempt: typeof a): SourceOrderScore => ({
@@ -565,8 +580,10 @@ export class PlaybackService {
       retry && attempt.source.key === previous && !((recovering || options.userRetry) && isBuiltinDrpy(attempt.source))
     // The source the viewer asked for is not raced against the others: it plays if it can.
     const own = asked ? attempts.filter(attempt => matchesPlaybackLine(attempt, asked)) : []
-    const rest = asked ? [] : attempts.filter(attempt => !deferPrevious(attempt))
-    const lastChance = asked ? [] : attempts.filter(deferPrevious)
+    const sameLine = keep ? attempts.filter(attempt => matchesPlaybackLine(attempt, keep)) : []
+    const others = asked ? [] : attempts.filter(attempt => !sameLine.includes(attempt))
+    const rest = others.filter(attempt => !deferPrevious(attempt))
+    const lastChance = others.filter(deferPrevious)
     const failed = new Map<typeof attempts[number], unknown>()
     const loginRequired = new Set<string>()
     // The picture that is enough: the one asked for, and nothing waits for more than 1080P.
@@ -585,7 +602,8 @@ export class PlaybackService {
       /** Sources whose first segment is in but whose picture is smaller than asked for, in the order they came in. */
       const held: Array<{ attempt: typeof list[number]; playback: Playback; score: DeliveryScore }> = []
       const timers = new Set<ReturnType<typeof setTimeout>>()
-      let next = 0, over = false, settling = false, waiting = false
+      const pending = [...list]
+      let over = false, settling = false, waiting = false
       const later = (work: () => void, ms: number) => {
         const timer = setTimeout(() => { timers.delete(timer); if (!over) work() }, ms)
         timers.add(timer)
@@ -622,9 +640,8 @@ export class PlaybackService {
         const finished = Date.now()
         const started = startedAt.get(attempt) ?? finished
         if (isCurrent()) this.options.health?.recordSuccess(attempt.source.key, item.id, episode, finished, Math.max(0, finished - started) / 1000, playback.quality)
-        const result = { ...playback, candidateId: attempt.candidateId, builtIn: !isCustomSource(attempt.source), builtinDrpy: isBuiltinDrpy(attempt.source) }
-        this.playbackLines.set(result, playbackLineKey(attempt.source.key, attempt.lineName))
-        resolve(result)
+        resolve({ ...playback, candidateId: attempt.candidateId, lineKey: playbackLineKey(attempt.source.key, attempt.lineName),
+          builtIn: !isCustomSource(attempt.source), builtinDrpy: isBuiltinDrpy(attempt.source), drpy: isDrpy(attempt.source) })
       }
       /** The best picture among those held; the earliest of equals. */
       const settleNow = () => { const best = held.reduce((a, b) => compareDelivery(b.score, a.score) > 0 ? b : a); win(best.attempt, best.playback) }
@@ -642,7 +659,7 @@ export class PlaybackService {
         if (margin !== undefined && margin < PLAYBACK_HEADROOM) this.setBack(item.id, attempt.source.key)
         else this.behind.delete(this.behindKey(item.id, attempt.source.key))
         const value = worth(reached.shown)
-        if (isBuiltinDrpy(attempt.source) && reached.playback.format === 'mp4') return win(attempt, reached.playback)
+        if (isDrpy(attempt.source) && reached.playback.format === 'mp4') return win(attempt, reached.playback)
         if (value >= enough && margin !== undefined && margin >= PLAYBACK_HEADROOM) return win(attempt, reached.playback)
         live.delete(attempt)
         held.push({ attempt, playback: reached.playback, score: { picture: value, margin } })
@@ -692,8 +709,12 @@ export class PlaybackService {
       const start = () => {
         if (over) return
         const fresh = () => [...live.values()].filter(entry => Date.now() - entry.started < turn).length
-        while (next < list.length && fresh() < 3 && live.size < LIVE_MAX) {
-          const attempt = list[next++]!, asked = Date.now()
+        while (pending.length && fresh() < 3 && live.size < LIVE_MAX) {
+          // Mirrors of one DRPY site share its JS runtime and must not time out in its queue.
+          const index = pending.findIndex(candidate => !isDrpy(candidate.source) ||
+            ![...live.keys()].some(active => active.source.key === candidate.source.key))
+          if (index < 0) break
+          const attempt = pending.splice(index, 1)[0]!, asked = Date.now()
           if (loginRequired.has(attempt.source.key)) continue
           const finishProbe = beginPlaybackMetric('probe', { workId: item.id, episode, sourceKey: attempt.source.key })
           const entry: { controller: AbortController; started: number; reached?: Reached } = { controller: new AbortController(), started: asked }
@@ -725,6 +746,11 @@ export class PlaybackService {
       list.filter(attempt => isBuiltinDrpy(attempt.source)),
       list.filter(attempt => !isBuiltinDrpy(attempt.source)),
     ]
+    if (sameLine.length) {
+      try { return await contest(sameLine) } catch { checkRoutePool(pool) }
+      const transient = sameLine.filter(attempt => TRANSIENT.test(reason(failed.get(attempt))))
+      if (transient.length) { try { return await contest(transient) } catch { checkRoutePool(pool) } }
+    }
     for (const group of [own, ...byRoute(rest), lastChance]) {
       const list = group.filter(eligible)
       if (list.length) { try { return await contest(list) } catch { /* Continue with the remaining candidates. */ } }
@@ -749,24 +775,24 @@ export class PlaybackService {
     checkRoutePool(pool)
     // Automatic recovery reaches the addresses that health ranking has set back, too: a line
     // that actually failed in the player has to be used up before the player is told so.
-    if (options.userRetry || options.tryCooledLast || recovering) {
-      const cooled = all.filter(attempt => untried(attempt) && !eligible(attempt))
-      for (const group of byRoute(cooled)) {
-        if (group.length) { try { return await contest(group) } catch { checkRoutePool(pool) } }
-      }
+    const allowCooled = options.userRetry || options.tryCooledLast || recovering
+    const cooled = all.filter(attempt => untried(attempt) && !eligible(attempt) && (allowCooled || isDrpy(attempt.source)))
+    for (const group of byRoute(cooled)) {
+      if (group.length) { try { return await contest(group) } catch { checkRoutePool(pool) } }
     }
     if (asked && !own.length && !all.some(attempt => matchesPlaybackLine(attempt, asked))) {
-      if (result.defaultRulesError && !pool?.sources.some(source => source.key === playbackSourceKey(asked))) throw result.defaultRulesError
+      if (result.catalogueError && !pool?.sources.some(source => source.key === playbackSourceKey(asked))) throw result.catalogueError
       throw new Error(extra.noEpisode)
     }
     // A reset connection or a deadline says nothing about the episode. Before telling the viewer
     // that it cannot be played, ask once more those that failed that way.
-    const again = [...own, ...rest, ...lastChance].filter(attempt => eligible(attempt) && TRANSIENT.test(reason(failed.get(attempt)))).slice(0, 3)
+    const again = [...failed.keys()].filter(attempt => !sameLine.includes(attempt) && (eligible(attempt) || isDrpy(attempt.source)) &&
+      TRANSIENT.test(reason(failed.get(attempt)))).slice(0, 3)
     for (const group of byRoute(again)) {
       if (group.length) { try { return await contest(group) } catch { checkRoutePool(pool) } }
     }
     if (loginRequired.size) throw new EpisodeLoginRequiredError()
-    if (recovering) throw new Error(extra.linesExhausted)
+    if (recovering || all.every(attempt => isDrpy(attempt.source))) throw new Error(extra.linesExhausted)
     throw new Error('片源暂时无法连接，请重试')
   }
 
@@ -831,7 +857,8 @@ export class PlaybackService {
         const { response } = await openPublic(episode.url, { headers: { ...headers, Range: 'bytes=0-16383' }, signal: reach })
         let head = Buffer.alloc(0)
         try {
-          if (![200, 206].includes(response.statusCode ?? 0) || /text\/html|application\/(?:json|xml)|\+(?:json|xml)(?:[;\s]|$)/i.test(String(response.headers['content-type']))) throw new Error('媒体不可用')
+          if (![200, 206].includes(response.statusCode ?? 0)) throw new Error('媒体不可用（' + response.statusCode + '）')
+          if (/text\/html|application\/(?:json|xml)|\+(?:json|xml)(?:[;\s]|$)/i.test(String(response.headers['content-type']))) throw new Error('媒体不可用')
           head = await within((async () => {
             const parts: Buffer[] = []
             let size = 0
@@ -1010,7 +1037,7 @@ export class PlaybackService {
       }
       void catalogue.complete.then(result => {
         catalogue.items = result.items
-        catalogue.defaultRulesError = result.defaultRulesError
+        catalogue.catalogueError = result.catalogueError
         finish()
         const entry = this.cache.get(key)
         if (pool?.signal.aborted || entry?.value !== catalogue) return
@@ -1033,7 +1060,7 @@ export class PlaybackService {
    */
   private async searchCandidates(item: MediaItem, hints: WorkHints, pool: RoutePool | undefined, onUpdate: (items: Candidate[]) => void): Promise<Catalogue> {
     let successes = 0
-    let defaultRulesError: Error | undefined
+    let catalogueError: Error | undefined
     type SearchSource = { source: PlaySource; rules: SourceRules }
     const ask = ({ source, rules }: SearchSource, queuedSignal?: AbortSignal) => (isCustomSource(source) ? this.customLimiter : this.limiter).run(async () => {
       checkRoutePool(pool)
@@ -1045,6 +1072,7 @@ export class PlaybackService {
       const asked = Date.now()
       try {
         const found: Candidate[] = []
+        let detailFailure: unknown
         const seen = new Set<string>()
         search: for (const term of workTerms(item.title, hints.aliases)) {
           for (let page = 1; page <= 2; page++) {
@@ -1064,7 +1092,10 @@ export class PlaybackService {
               let exact: RawVod | undefined = raw.vod_play_url ? raw : undefined
               if (isCustomSource(source)) {
                 if (!exact || needsCustomDetail(item, raw, hints.aliases)) {
-                  exact = await readCustomDetail(source, readRoute, raw, signal, this.options.spiders ?? this.options.routes?.spiders).catch(() => undefined)
+                  exact = await readCustomDetail(source, readRoute, raw, signal, this.options.spiders ?? this.options.routes?.spiders).catch(error => {
+                    if (isDrpy(source) && (drpyCatalogueError(error) || TRANSIENT.test(reason(error)))) detailFailure = error
+                    return undefined
+                  })
                 }
               } else if (!exact) {
                 const detailUrl = new URL(source.api); detailUrl.searchParams.set('ac', 'videolist'); detailUrl.searchParams.set('ids', id)
@@ -1087,10 +1118,12 @@ export class PlaybackService {
           }
         }
         checkRoutePool(pool)
+        if (!found.length && detailFailure) throw detailFailure
         this.failures.delete(source.key)
         return found
       } catch (error) {
         checkRoutePool(pool)
+        if (isDrpy(source) && drpyCatalogueError(error)) throw error
         const before = this.failures.get(source.key)
         const count = (before?.count ?? 0) + 1
         // A source this network cannot reach has been gone all along: it is not waited for.
@@ -1174,7 +1207,7 @@ export class PlaybackService {
     const searchDefault = async () => {
       if (!loadingDefaults) return []
       const rules = await this.loadDefaultRules().catch(error => {
-        defaultRulesError = error instanceof Error ? error : new Error(extra.defaultSourcesUnavailable)
+        catalogueError = error instanceof Error ? error : new Error(extra.defaultSourcesUnavailable)
         return EMPTY_SOURCE_RULES
       })
       checkRoutePool(pool)
@@ -1187,11 +1220,12 @@ export class PlaybackService {
       checkRoutePool(pool)
       const answers = groups.flat()
       let found = flat(answers.map(({ result }) => result))
-      if (found.length) return { items: rank(found), defaultRulesError }
+      if (found.length) return { items: rank(found), catalogueError }
 
       // A catalogue can carry the only copy of the work. Give recent failures a second chance.
       let silent = answers.filter(({ result }) => result.status === 'rejected')
-      const stumbled = silent.filter(({ source }) => {
+      const stumbled = silent.filter(({ source, result }) => {
+        if (result.status === 'rejected' && drpyCatalogueError(result.reason)) return false
         const failure = this.failures.get(source.key)
         return (failure?.count ?? 0) < 3 && failure?.since !== 0
       })
@@ -1204,13 +1238,18 @@ export class PlaybackService {
         silent = silent.filter(answer => { const at = stumbled.indexOf(answer); return at < 0 || again[at]!.status === 'rejected' })
       }
       if (!found.length) {
-        if (defaultRulesError) throw defaultRulesError
+        if (catalogueError) throw catalogueError
+        // Availability, playback and the picker share this short-lived verdict.
+        const issues = answers.map(({ result }) => result.status === 'rejected' ? drpyCatalogueError(result.reason) : undefined)
+        if (issues.length && issues.every(issue => issue && issue === issues[0])) {
+          return { items: [], catalogueError: new Error(issues[0]) }
+        }
         if (!answers.length) throw new Error(pool?.builtInEnabled === false ? extra.customRouteNoneEnabled : extra.sourceUnavailable)
         // A recently silent catalogue may carry the work. Wait for it again on the next lookup.
         const unanswered = silent.some(({ source }) => { const failure = this.failures.get(source.key); return !failure || Date.now() - failure.since < SOURCE_GONE_AFTER })
         if (!successes || unanswered) throw new Error(extra.unavailable)
       }
-      return { items: rank(found), defaultRulesError }
+      return { items: rank(found), catalogueError }
     }).finally(() => clearTimeout(timer))
     return Promise.race([
       head.then((items): Catalogue => ({
