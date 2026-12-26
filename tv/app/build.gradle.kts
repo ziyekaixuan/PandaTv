@@ -78,7 +78,7 @@ android {
 
     defaultConfig {
         applicationId = "app.panda.tv"
-        minSdk = 22
+        minSdk = 21
         targetSdk = 34
         versionCode = (tvVersion["versionCode"] as Number).toInt()
         versionName = tvVersion["version"] as String

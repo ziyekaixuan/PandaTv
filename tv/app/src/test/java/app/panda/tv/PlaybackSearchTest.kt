@@ -48,6 +48,116 @@ class PlaybackSearchTest {
         { rules }, WarmMediaCache(), fetch, searchGraceMs = 40L, requeryDelayMs = 10L,
     )
 
+    @Test fun `catalogue credits respect enabled sources and record exclusions`() = runBlocking {
+        val first = rules.sources.first().copy(enabled = false)
+        val second = rules.sources.last().copy(excludedRecordIds = setOf("blocked"))
+        val requests = AtomicInteger()
+        val service = PlaybackService({ rules.copy(sources = listOf(first, second)) }, WarmMediaCache(), CatalogueFetcher { _, _ ->
+            requests.incrementAndGet()
+            """{"list":[
+              {"vod_name":"剧名泰语","vod_id":"ok","vod_douban_id":50,"vod_actor":"甲甲/乙乙"},
+              {"vod_name":"剧名","vod_id":"blocked","vod_douban_id":51,"vod_actor":"丙丙"},
+              {"vod_name":"剧名","type_name":"伦理","vod_douban_id":52,"vod_actor":"丁丁"}]}"""
+        })
+        val credits = service.findCredits("剧名")
+        assertEquals(1, requests.get())
+        assertEquals(listOf("甲甲", "乙乙"), credits.map { it.name })
+        assertTrue(credits.all { it.id == "db-50" })
+    }
+
+    @Test fun `suggestions require a matching enabled listing with a usable play line`() = runBlocking {
+        val first = rules.sources.first().copy(enabled = false)
+        val second = rules.sources.last().copy(excludedRecordIds = setOf("blocked"))
+        val calls = AtomicInteger()
+        val disabled = AtomicInteger()
+        var payload = found("ok")
+        val service = PlaybackService({ rules.copy(sources = listOf(first, second)) }, WarmMediaCache(), CatalogueFetcher { url, _ ->
+            if (url.startsWith(first.api)) disabled.incrementAndGet()
+            calls.incrementAndGet()
+            payload
+        })
+        suspend fun suggest() = service.availableSuggestions(listOf(item, item.copy(id = "duplicate"))) { WorkHints() }
+        assertEquals(listOf(item), suggest())
+        assertEquals(listOf(item), suggest())
+        assertEquals(1, calls.get())
+        assertEquals(null, service.knownAvailability(item.id))
+        service.invalidateCaches()
+        for (bad in listOf(found("blocked"), found("other").replace(item.title, "Other"), found("wrong").replace("2023", "2010"),
+            found("trailer", "预告片\$https://cdn.example.com/1.m3u8"), found("empty", ""))) {
+            payload = bad
+            assertTrue(suggest().isEmpty())
+        }
+        assertEquals(0, disabled.get())
+    }
+
+    @Test fun `suggestion cancellation releases pending catalogue requests`() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
+        val playback = service { _, _ ->
+            started.complete(Unit)
+            try {
+                delay(30_000)
+                found("late")
+            } finally {
+                stopped.complete(Unit)
+            }
+        }
+        withTimeout(3000) {
+            val suggestions = async { playback.availableSuggestions(listOf(item)) { WorkHints() } }
+            started.await()
+            suggestions.cancelAndJoin()
+            stopped.await()
+        }
+        assertEquals(null, playback.knownAvailability(item.id))
+    }
+
+    @Test fun `suggestions share sequel lookups and publish earlier matches without waiting for a slow title`() = runBlocking {
+        val series = listOf("复仇者联盟", "复仇者联盟3：无限战争", "复仇者联盟4：终局之战").mapIndexed { i, name ->
+            item.copy(id = "film-$i", title = name, type = MediaType.MOVIE)
+        }
+        val slow = item.copy(title = "慢剧集")
+        val published = CompletableDeferred<Unit>()
+        val lookups = AtomicInteger()
+        val singleSource = rules.copy(sources = rules.sources.take(1))
+        val playback = PlaybackService({ singleSource }, WarmMediaCache(), CatalogueFetcher { url, _ ->
+            val term = java.net.URLDecoder.decode(url.substringAfter("wd=").substringBefore('&'), "UTF-8")
+            if (term == "慢剧集") {
+                published.await()
+                found("other").replace(item.title, slow.title)
+            } else {
+                lookups.incrementAndGet()
+                val rows = if (term == "复仇者联盟") series.map { movie ->
+                    mapOf("vod_id" to movie.id, "vod_name" to movie.title, "vod_year" to "2023",
+                        "type_name" to "电影", "vod_play_url" to "正片\$https://cdn.example.com/1.m3u8")
+                } else emptyList()
+                Json.stringify(mapOf("list" to rows))
+            }
+        })
+        val ranked = listOf(slow) + series
+        val suggestions = playback.availableSuggestions(ranked, onUpdate = { results ->
+            if (results == series) published.complete(Unit)
+        }) { WorkHints() }
+        assertTrue(published.isCompleted)
+        assertEquals(ranked, suggestions)
+        assertEquals(1, lookups.get())
+    }
+
+    @Test fun `series suggestions combine different catalogue pages with one request per source`() = runBlocking {
+        val sources = repositorySourceRules().sources.filter { it.enabled }.sortedByDescending { it.priority }.take(3)
+        val series = listOf("蜡笔小新", "蜡笔小新：我们的恐龙日记", "蜡笔小新：新次元").mapIndexed { index, name ->
+            item.copy(id = "series-$index", title = name)
+        }
+        val calls = AtomicInteger()
+        val playback = PlaybackService({ rules.copy(sources = sources) }, WarmMediaCache(), CatalogueFetcher { url, _ ->
+            calls.incrementAndGet()
+            val index = sources.indexOfFirst { url.startsWith(it.api) }
+            val term = java.net.URLDecoder.decode(url.substringAfter("wd=").substringBefore('&'), "UTF-8")
+            if (term == "蜡笔小新") found("show-$index").replace(item.title, series[index].title) else """{"list":[]}"""
+        })
+        assertEquals(series, playback.availableSuggestions(series) { WorkHints() })
+        assertEquals(3, calls.get())
+    }
+
     @Test fun `a series retains its first available episode with an upstream total`() = runBlocking {
         val playback = service { _, _ -> found("first-episode") }
         val available = playback.availability(item, WorkHints(totalEpisodes = 50), complete = true)
@@ -55,6 +165,18 @@ class PlaybackSearchTest {
         val merged = item.copy(episodes = available.episodes, totalEpisodes = 50)
         assertEquals("1/50集", Rules.episodeCountText(merged))
         assertEquals("连载中", Rules.seriesStatusText(merged))
+    }
+
+    @Test fun `a sequel missing from the series page is retried by its subtitle`() = runBlocking {
+        val sequel = item.copy(title = "蜡笔小新：我们的恐龙日记")
+        val requests = mutableListOf<String>()
+        val playback = service { url, _ ->
+            val term = java.net.URLDecoder.decode(url.substringAfter("wd=").substringBefore('&'), "UTF-8")
+            requests.add(term)
+            if (term == "我们的恐龙日记") found("movie").replace(item.title, sequel.title) else """{"list":[]}"""
+        }
+        assertEquals(listOf(sequel), playback.availableSuggestions(listOf(sequel)) { WorkHints() })
+        assertEquals(listOf("蜡笔小新", "我们的恐龙日记"), requests)
     }
 
     @Test fun `a station exposes both flags and plays the selected flag for the correct episode`() = runBlocking {
@@ -70,15 +192,18 @@ class PlaybackSearchTest {
             ))
             override fun detail(site: TvBoxSite, vodId: String): TvBoxVod? = null
             override fun play(site: TvBoxSite, flag: String, id: String): TvBoxPlayResult {
+                if (id == "opaque-1") Thread.sleep(11_000L)
                 played.add(flag to id)
                 return TvBoxPlayResult("https://media.example.org/$flag/$id.mp4", format = "mp4")
             }
         }
         val playback = PlaybackService({ rules }, WarmMediaCache(), searchGraceMs = 10L, betterPictureMs = 10L, customRoutes = routes)
+        assertEquals(listOf(item), playback.availableSuggestions(listOf(item)) { WorkHints() })
+        assertTrue(played.isEmpty())
         val choices = playback.sources(item, 1).list
         assertEquals(listOf("Station / first", "Station / second"), choices.map { it.name })
         val second = choices[1]
-        assertTrue(playback.resolve(item, 1, from = second.key).url.endsWith("/second/opaque-1.mp4"))
+        assertTrue(withTimeout(18_000L) { playback.resolve(item, 1, from = second.key) }.url.endsWith("/second/opaque-1.mp4"))
         assertEquals(second.key, playback.sources(item, 1).current)
         assertEquals(choices, playback.sources(item, 2).list)
         assertTrue(playback.resolve(item, 2).url.endsWith("/second/opaque-2.mp4"))
@@ -168,6 +293,16 @@ class PlaybackSearchTest {
         val catalogue = withTimeout(2_000L) { playback.availability(item) }
         assertEquals(30, catalogue.episodes)
         assertEquals(null, catalogue.episodeTitles)
+    }
+
+    @Test
+    fun `explicit detail retry refreshes a confirmed empty catalogue`() = runBlocking {
+        var empty = true
+        val playback = service { _, _ -> if (empty) """{"list":[],"pagecount":1}""" else found("1") }
+        assertEquals(Copy.Extra.SOURCE_UNAVAILABLE, errorOf { playback.availability(item) }.message)
+        empty = false
+        assertEquals(Copy.Extra.SOURCE_UNAVAILABLE, errorOf { playback.availability(item) }.message)
+        assertEquals(1, playback.availability(item, userRetry = true).episodes)
     }
 
     @Test
@@ -951,5 +1086,46 @@ class PlaybackSearchTest {
         assertEquals(3, playback.knownAvailability(item.id)?.episodes)
         playback.invalidateCaches()
         assertEquals(null, playback.knownAvailability(item.id))
+    }
+
+    @Test
+    fun `non-drpy tvbox cloud 4k playback disables publicMedia to preserve redirect headers`() = runBlocking {
+        val cloudSite = TvBoxSite("wex:Wogg", "玩偶4K", 3, "csp_Wogg", crawlerKey = "csp_Wogg")
+        val cloudUrl = "https://dl.example.org/download/ep1.mkv?auth=1"
+        val cloudHeaders = mapOf(
+            "Cookie" to "__pus=token123",
+            "User-Agent" to "Mozilla/5.0 Quark",
+            "Referer" to "https://pan.quark.cn/",
+        )
+        val routes = object : CustomRouteResolver {
+            override fun hasActiveRoute() = true
+            override fun usesBuiltInRoutes() = false
+            override fun configuredCloudProviders() = setOf(CloudDriveProvider.QUARK)
+            override suspend fun loadActiveConfig() = TvBoxConfig("https://config.example.org/wex", sites = listOf(cloudSite))
+            override fun search(site: TvBoxSite, keyword: String, quick: Boolean) = listOf(
+                TvBoxVod(
+                    id = "wogg-1",
+                    name = item.title,
+                    year = "2023",
+                    typeName = "电视剧",
+                    playFrom = "夸克原画",
+                    playUrl = "第1集\$quark-file-1",
+                    siteKey = site.key,
+                ),
+            )
+            override fun detail(site: TvBoxSite, vodId: String): TvBoxVod? = null
+            override fun play(site: TvBoxSite, flag: String, id: String) = TvBoxPlayResult(
+                url = cloudUrl,
+                headers = cloudHeaders,
+                parse = false,
+                jx = false,
+            )
+        }
+        val playback = PlaybackService({ rules }, WarmMediaCache(), searchGraceMs = 10L, customRoutes = routes)
+        val resolved = playback.resolve(item, 1, from = "tvbox:${cloudSite.key}")
+        assertEquals(cloudUrl, resolved.url)
+        assertEquals("mp4", resolved.format)
+        assertEquals(false, resolved.publicMedia)
+        assertEquals(cloudHeaders, resolved.headers)
     }
 }

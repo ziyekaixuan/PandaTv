@@ -21,6 +21,7 @@ import app.panda.tv.playback.RuleCalibration
 import app.panda.tv.playback.RuleCalibrationLoader
 import app.panda.tv.playback.RemoteSourceRules
 import app.panda.tv.playback.WarmMediaCache
+import app.panda.tv.state.ChannelFilterStore
 import app.panda.tv.state.SourceHealthStore
 import app.panda.tv.state.UserStore
 import app.panda.tv.state.UserStateWriter
@@ -38,6 +39,8 @@ import java.io.File
 class PandaTvApp : Application() {
     internal var firstLaunch = true
     lateinit var userStore: UserStore
+        private set
+    lateinit var channelFilters: ChannelFilterStore
         private set
     lateinit var userWriter: UserStateWriter
         private set
@@ -73,6 +76,7 @@ class PandaTvApp : Application() {
 
         val metaDir = File(filesDir, "cache").apply { mkdirs() }
         userStore = UserStore(File(filesDir, "user-state.json"))
+        channelFilters = ChannelFilterStore(File(filesDir, "channel-filters.json"))
         userWriter = UserStateWriter(userStore, appScope, onCommitted = { action, _ ->
             if (action is StateAction.UpdateSettings) PlaybackPreferences.defaultsSaved(action)
         })
@@ -111,6 +115,7 @@ class PandaTvApp : Application() {
             health = sourceHealth,
             alignment = ruleCalibration?.alignment,
             customRoutes = tvBox,
+            loadSuggestionRules = sourceRules::loadForSuggestions,
         ) { src, reason, ms ->
             Log.i("PandaTV", "[source] $src (${ms}ms): $reason")
         }

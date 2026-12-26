@@ -96,4 +96,65 @@ describe('mobile back navigation handler', () => {
     expect(mainActivity).toMatch(/override fun onBackPressed\(\)\s*\{\s*handleBackNavigation\(\)\s*\}/)
     expect(mainActivity).toContain('再按一次返回退出')
   })
+
+  it('keeps the phone search landing layer between results and the previous page', async () => {
+    const { historyMock } = installBrowserGlobals('#/')
+    const replaceState = vi.spyOn(historyMock, 'replaceState')
+    const router = await import('../src/renderer/router')
+
+    router.go('/channel/movie')
+    router.submitSearch('周星驰')
+    router.submitSearch('功夫')
+    expect(location.hash).toBe('#/search?q=' + encodeURIComponent('功夫'))
+
+    historyMock.back.mockClear()
+    const replaced = replaceState.mock.calls.length
+    expect(router.handleBack({ searchLanding: true })).toBe('back')
+    expect(historyMock.back).not.toHaveBeenCalled()
+    expect(replaceState).toHaveBeenCalledTimes(replaced + 1)
+    expect(replaceState).toHaveBeenLastCalledWith({ pandaIndex: 2 }, '', '#/search')
+
+    expect(router.handleBack({ searchLanding: true })).toBe('back')
+    expect(historyMock.back).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns desktop and tablet search results to the previous page after consecutive queries', async () => {
+    const { historyMock } = installBrowserGlobals('#/')
+    const replaceState = vi.spyOn(historyMock, 'replaceState')
+    const router = await import('../src/renderer/router')
+
+    router.go('/channel/movie')
+    router.submitSearch('周星驰')
+    router.submitSearch('功夫')
+    expect(location.hash).toBe('#/search?q=' + encodeURIComponent('功夫'))
+
+    historyMock.back.mockClear()
+    const replaced = replaceState.mock.calls.length
+    expect(router.handleBack()).toBe('back')
+    expect(historyMock.back).toHaveBeenCalledTimes(1)
+    expect(replaceState).toHaveBeenCalledTimes(replaced)
+    expect(location.hash).toBe('#/search?q=' + encodeURIComponent('功夫'))
+  })
+
+  it('falls back home when a desktop search result is the first history entry', async () => {
+    const { historyMock } = installBrowserGlobals('#/search?q=' + encodeURIComponent('周星驰'))
+    const router = await import('../src/renderer/router')
+
+    expect(router.handleBack()).toBe('back')
+    expect(location.hash).toBe('#/')
+    expect(historyMock.back).not.toHaveBeenCalled()
+  })
+
+  it('forwards a direct phone search result through the landing page before home', async () => {
+    const { historyMock } = installBrowserGlobals('#/search?q=' + encodeURIComponent('周星驰'))
+    const router = await import('../src/renderer/router')
+
+    expect(router.handleBack({ searchLanding: true })).toBe('back')
+    expect(location.hash).toBe('#/search')
+    expect(historyMock.back).not.toHaveBeenCalled()
+
+    expect(router.handleBack({ searchLanding: true })).toBe('back')
+    expect(location.hash).toBe('#/')
+    expect(historyMock.back).not.toHaveBeenCalled()
+  })
 })

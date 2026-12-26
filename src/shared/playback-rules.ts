@@ -24,6 +24,8 @@ export interface SourceRules {
 }
 
 export interface RawVod {
+  vod_actor?: string
+  vod_douban_id?: number | string
   vod_id?: string | number
   vod_name?: string
   vod_year?: string | number
@@ -68,6 +70,29 @@ const squash = (raw: string) =>
 
 export function normalizedTitle(raw: string): string {
   return squash(raw).replace(LANGUAGE, '')
+}
+
+/** Bounded secondary discovery for submitted titles missing from the metadata index. */
+export async function catalogueCredits(sources: PlaySource[], query: string, read: (url: URL) => Promise<string>) {
+  const title = normalizedTitle(query)
+  if (!title) return []
+  const replies = await Promise.allSettled(sources.filter(source => source.enabled).slice(0, 2).map(async source => {
+    const url = new URL(source.api)
+    url.searchParams.set('ac', 'detail')
+    url.searchParams.set('wd', query)
+    url.searchParams.set('pg', '1')
+    const payload = JSON.parse(await read(url)) as { list?: RawVod[] }
+    if (!Array.isArray(payload.list)) return []
+    return payload.list.slice(0, 30).flatMap(entry => {
+      if (!entry || typeof entry.vod_name !== 'string' || normalizedTitle(entry.vod_name) !== title ||
+        source.excludedRecordIds?.includes(String(entry.vod_id)) || adultShelf(String(entry.type_name ?? ''))) return []
+      const id = String(entry.vod_douban_id ?? '')
+      if (!/^[1-9]\d{0,15}$/.test(id) || typeof entry.vod_actor !== 'string') return []
+      return entry.vod_actor.split(/[,，、/|]/).slice(0, 3).map(name => name.trim())
+        .filter(name => name.length >= 2 && name.length <= 100).map(name => ({ id: 'db-' + id, name }))
+    })
+  }))
+  return replies.flatMap(reply => reply.status === 'fulfilled' ? reply.value : [])
 }
 
 export interface TitleKey {

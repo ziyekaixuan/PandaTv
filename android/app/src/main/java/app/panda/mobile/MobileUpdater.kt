@@ -325,7 +325,14 @@ class MobileUpdater(
         private const val MAX_APK_BYTES = 256L * 1024L * 1024L
         private const val PROGRESS_STEP_BYTES = 64L * 1024L
 
-        val DEFAULT_PREFIXES = listOf("https://gh-proxy.com/", "")
+        val DEFAULT_PREFIXES = listOf(
+            "https://gh-proxy.org/",
+            "https://hk.gh-proxy.com/",
+            "https://edgeone.gh-proxy.com/",
+            "https://ghfast.top/",
+            "https://gh-proxy.com/",
+            "",
+        )
 
         private val APK_NAME_REGEX = Regex("^Panda-Android-(\\d{1,6}\\.\\d{1,6}\\.\\d{1,6})\\.apk$")
         private val ASSET_URL_REGEX = Regex(

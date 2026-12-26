@@ -226,7 +226,9 @@ internal class TvBoxSniffer(private val context: Context) {
             val path = runCatching { URI(url).path.orEmpty().lowercase() }.getOrDefault("")
             val type = mime.orEmpty().substringBefore(';').trim().lowercase()
             if (path.endsWith(".m3u8") || type in setOf("application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl")) return "hls"
-            if (path.endsWith(".mp4") || type == "video/mp4") return "mp4"
+            if (path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".webm") ||
+                path.endsWith(".flv") || path.endsWith(".ts") ||
+                type in setOf("video/mp4", "video/x-matroska", "video/webm", "video/x-flv", "video/mp2t")) return "mp4"
             return null
         }
 

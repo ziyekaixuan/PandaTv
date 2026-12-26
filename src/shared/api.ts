@@ -47,7 +47,8 @@ export type UpdateDownloadProgress = { transferred: number; total: number }
 export type AppNotice = { code: string; message: string }
 export type LibraryFailure = { id: string; code: string }
 export type LibraryPage = Page<MediaItem> & { failures: LibraryFailure[]; pending: string[] }
-export type SearchResults = { items: MediaItem[]; warning?: { code: string; message: string } }
+export type ActorMatch = PersonInfo & { workIds: string[] }
+export type SearchResults = { items: MediaItem[]; actors?: ActorMatch[]; warning?: { code: string; message: string } }
 export type StateRecovery = { needed: boolean; canRestore: boolean; canExport?: boolean }
 export type PlaybackRuntimeRules = { alignment: ResolvedAlignmentConfig; buffer: ResolvedBufferConfig; budget: ResolvedBudgetConfig }
 export type CastDevice = { id: string; name: string }
@@ -80,7 +81,7 @@ export interface PandaBridge {
     person(id: string): Promise<PersonInfo>
     /** Everything the person worked on, best rated first, a page at a time. */
     personWorks(id: string, cursor?: string): Promise<Page<MediaItem>>
-    availability(id: string, preferredEpisode?: number, episodeKey?: string): Promise<Availability>
+    availability(id: string, preferredEpisode?: number, episodeKey?: string, userRetry?: boolean): Promise<Availability>
     retryPlayback(id: string, episode: number, quality?: Quality, failure?: 'probe' | 'stall'): Promise<Playback>
     /** Which sources carry the episode; the player offers them when there is more than one. */
     sources(id: string, episode: number, episodeKey?: string): Promise<PlaySources>
@@ -119,8 +120,6 @@ export interface PandaBridge {
     maximize(): Promise<void>
     close(): Promise<void>
     fullscreen(value: boolean): Promise<void>
-    /** Android phones hand layout back to the native rotation when a text field needs the system IME. */
-    requestNativeFullscreenOrientation?(): Promise<void>
     getState(): Promise<WindowState>
     subscribe(listener: (state: WindowState) => void): () => void
   }

@@ -158,16 +158,7 @@ def main():
         if query == "三体":
             focus = h.open_santi_series(d)
         else:
-            h.wait_for(d, lambda ns: not h.has_keypad(ns) and any(
-                n["focused"] and n["cy"] > 250 for n in ns
-            ), timeout=35)
-            for step in range(36):
-                focus = h.find_focused(h.dump_nodes(d))
-                if focus and query in focus["childTexts"]:
-                    break
-                h.key("dpad_right" if step % 6 < 5 else "dpad_down", wait=.15)
-            else:
-                raise AssertionError(f"Real subject not found: {query}")
+            focus = h.focus_search_result(d, query)
             h.key("enter", wait=.3)
             h.wait_for(d, lambda ns: any(
                 t == "播放" or t.startswith("继续播放") for t in h.texts(ns)

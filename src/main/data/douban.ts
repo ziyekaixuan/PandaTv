@@ -6,14 +6,15 @@ import { SEARCH_QUERY_MAX } from '../../contract/constants';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DataError, DoubanHttp, type DataWarning } from './http';
-import { landscapePhoto, list, normalize, personId, portraitUrl, positive, principalCredits, requiredArray, row, subjectId, text, type DoubanKind, type Normalized } from './normalize';
+import { landscapePhoto, list, normalize, personId, positive, principalCredits, requiredArray, row, subjectId, text, type DoubanKind, type Normalized } from './normalize';
 import { MetadataStore } from './store';
-import { librarySlice, readLibrary } from './catalog';
+import { librarySlice, optionalRecommendations, readLibrary, readListedSubject } from './catalog';
 import { searchPages, searchResponse, uniqueTitles, type SearchRows } from './search';
+import { filmographySearch, personProfile, personWorkPage, suggestedPeople, type FindCredits, type ReadFilmography } from './filmography';
 import { GENRES, LANES, REGIONS, yearChoices } from './taxonomy';
 import { CHANNEL_FALLBACK_COLLECTIONS, PAGE_SIZE, channelCursor, channelRows, fallbackItems, nextChannelCursor } from './channel';
 import { hotQueries, loadHotSearches } from './hot-search';
-import { initialQuery, suggestedSubjectIds } from '../../shared/title-search';
+import { initialQuery, searchTopics, suggestedSubjectIds } from '../../shared/title-search';
 import { SearchTitleVocabulary } from './title-search';
 
 const BASE = 'https://m.douban.com/rexxar/api/v2';
@@ -496,35 +497,27 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
    * chose for it (`credits`): the same eight people at most on every read, with their photos.
    * The page shows those and nobody else.
    */
-  private async readSubject(rawId: string, signal?: AbortSignal): Promise<Normalized> {
+  private async readSubject(rawId: string, signal?: AbortSignal) {
     await this.store.ready;
-    signal?.throwIfAborted();
     const known = this.store.get(`db-${rawId}`);
-    const first = known?.kind ?? 'movie';
-    let detail: Normalized | undefined;
-    for (const kind of [first, first === 'movie' ? 'tv' : 'movie'] as DoubanKind[]) {
-      try {
-        detail = await this.http.json(endpoint(`${kind}/${rawId}`), DETAIL_TTL, value => {
-          const normalized = normalize(value, kind);
-          if (!normalized || normalized.item.id !== `db-${rawId}`) throw new DataError('NOT_FOUND', 'Douban subject not found');
-          return normalized;
-        }, false, DETAIL_TTL, signal);
-        break;
-      } catch (error) {
-        if (!(error instanceof DataError) || error.code !== 'NOT_FOUND' || kind !== first) throw error;
-      }
-    }
-    if (!detail) throw new DataError('NOT_FOUND', 'Douban subject not found');
-    return detail;
+    const result = await readListedSubject(known, kind => this.http.json(endpoint(`${kind}/${rawId}`), DETAIL_TTL, value => {
+      const record = normalize(value, kind);
+      if (!record || record.item.id !== `db-${rawId}`) throw new DataError('NOT_FOUND', 'Douban subject not found');
+      return { record };
+    }, false, DETAIL_TTL, signal), signal);
+    if (result.fromListing) this.warn({ code: 'CACHED', operation: 'subject:' + rawId, message: 'Showing saved metadata', at: Date.now() });
+    return result;
   }
   async subject(id: string, signal?: AbortSignal): Promise<MediaItem> {
-    const detail = await this.readSubject(subjectId(id), signal);
+    const { record: detail, fromListing } = await this.readSubject(subjectId(id), signal);
+    if (fromListing) return this.present(detail.item);
     if (detail.item.cast) detail.item.cast = detail.item.cast.slice(0, LEAD_ACTORS);
     signal?.throwIfAborted();
     return (await this.remember([detail]))[0];
   }
   private async loadDetail(rawId: string): Promise<Detail> {
-    const detail = await this.readSubject(rawId);
+    const { record: detail, fromListing } = await this.readSubject(rawId);
+    if (fromListing) return this.present(detail.item);
     const path = `${detail.kind}/${rawId}`;
     const [credits, photos] = await Promise.allSettled([
       this.http.json(endpoint(`${path}/credits`), DETAIL_TTL, principalCredits),
@@ -543,26 +536,20 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
     return people?.length ? { ...item, people } : item;
   }
 
+  private readonly readFilmography: ReadFilmography = (url, signal, validate) =>
+    this.http.json(url, SEARCH_TTL, validate, false, SEARCH_TTL, signal);
+
   async person(id: string): Promise<PersonInfo> {
     const rawId = personId(id);
-    return this.http.json(endpoint(`celebrity/${rawId}`), DETAIL_TTL, value => {
-      const source = row(value), cover = row(source.cover);
-      const name = text(source.title);
-      if (!name || name.length > 100) throw new DataError('INVALID_RESPONSE', 'Missing name in person response');
-      const photo = portraitUrl(row(cover.normal).url) ?? portraitUrl(row(cover.large).url);
-      return { id: rawId, name, ...(photo ? { photo: this.options.imageUrl(photo) } : {}) };
-    });
+    const { name, photo } = await this.http.json(endpoint(`celebrity/${rawId}`), DETAIL_TTL, personProfile);
+    return { id: rawId, name, ...(photo ? { photo: this.options.imageUrl(photo) } : {}) };
   }
-  /** Everything the person worked on, in Douban's order: best rated first, unrated and unreleased last. */
+
   async personWorks(id: string, cursor?: string): Promise<Page<MediaItem>> {
     const rawId = personId(id);
-    // The cursor is where the next page starts.
-    if (cursor !== undefined && (!/^\d{1,5}$/.test(cursor) || Number(cursor) % PAGE_SIZE !== 0)) throw new DataError('INVALID_INPUT', 'Invalid works cursor');
-    const start = Number(cursor ?? 0);
-    const response = await this.listing(`celebrity/${rawId}/works`, {}, start, 'works');
-    const values = requiredArray(response, 'works').flatMap(entry => normalize(row(entry).work) ?? []);
-    const total = positive(response.total) ?? 0;
-    return { items: await this.remember(values), next: start + PAGE_SIZE < total ? String(start + PAGE_SIZE) : null };
+    const page = await personWorkPage(rawId, cursor, start => this.listing(`celebrity/${rawId}/works`, {}, start, 'works'),
+      this.readFilmography, (name, signal) => this.searchRows(name, 50, true, 12, signal));
+    return { items: await this.remember(page.items), next: page.next };
   }
 
   async related(id: string): Promise<MediaItem[]> {
@@ -570,7 +557,7 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
     await this.store.ready;
     if (!this.store.get(`db-${rawId}`)) await this.subject(rawId);
     const kind = this.store.get(`db-${rawId}`)!.kind;
-    const values = await this.http.json(endpoint(`${kind}/${rawId}/recommendations`, { count: 14 }), LIST_TTL, value => requiredArray(value));
+    const values = await this.http.json(endpoint(`${kind}/${rawId}/recommendations`, { count: 14 }), LIST_TTL, value => requiredArray(value)).catch(optionalRecommendations);
     return this.remember(values.flatMap(value => normalize(value, kind) ?? []).filter(value => value.item.id !== `db-${rawId}`).slice(0, 14));
   }
 
@@ -613,52 +600,54 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
     return { items: rows.filter((item): item is MediaItem => Boolean(item)), next: nextCursor, failures: failures.sort((a, b) => chunk.indexOf(a.id) - chunk.indexOf(b.id)), pending };
   }
 
-  private async searchPage(q: string, start: number, count: number) {
+  private async searchPage(q: string, start: number, count: number, signal?: AbortSignal) {
     return this.http.json(endpoint('search/movie', { q, start, count }), SEARCH_TTL, value => {
       requiredArray(value, 'items');
       if (text(row(value).banned)) throw new DataError('UPSTREAM', 'Search query was rejected');
       return row(value);
-    });
+    }, false, SEARCH_TTL, signal);
   }
   private searchQuery(q: string) {
     if (typeof q !== 'string' || q.length > SEARCH_QUERY_MAX) throw new DataError('INVALID_INPUT', 'Invalid search query');
     return q.trim();
   }
-  private async searchRows(q: string, count: number, paginate: boolean): Promise<SearchRows> {
+  private async searchRows(q: string, count: number, paginate: boolean, maxPages = 4, signal?: AbortSignal): Promise<SearchRows> {
     const fallbackFailure = this.searchFallbackFailure;
     // Suppress background suggestions during an outage, but let submitted searches retry the primary endpoint.
-    if (!paginate && fallbackFailure && fallbackFailure.until > Date.now()) return this.searchFallback(q, count, fallbackFailure.error);
+    if (!paginate && fallbackFailure && fallbackFailure.until > Date.now()) return this.searchFallback(q, count, fallbackFailure.error, false, signal);
     let first: Record<string, unknown>;
     try {
-      first = await this.searchPage(q, 0, count);
+      first = await this.searchPage(q, 0, count, signal);
       this.searchFallbackFailure = undefined;
     }
     catch (error) {
+      signal?.throwIfAborted();
       if (!(error instanceof DataError) || error.code === 'INVALID_INPUT' || error.message === 'Search query was rejected') throw error;
       this.searchFallbackFailure = { until: Date.now() + 60_000, error };
       this.diagnostic('search:primary', error);
-      return this.searchFallback(q, count, error);
+      return this.searchFallback(q, count, error, paginate, signal);
     }
-    const rows = await searchPages(first, count, paginate ? start => this.searchPage(q, start, count) : undefined);
+    const rows = await searchPages(first, count, paginate ? start => this.searchPage(q, start, count, signal) : undefined, maxPages);
     if (rows.warning) this.diagnostic('search:page', rows.warning);
     return rows;
   }
-  private async searchFallback(q: string, count: number, primaryError: DataError): Promise<SearchRows> {
+  private async searchFallback(q: string, count: number, primaryError: DataError, submitted = false, signal?: AbortSignal): Promise<SearchRows> {
     try {
-      const hints = await this.fallbackHttp.json(`https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(q)}`, SEARCH_TTL, value => requiredArray(value), false, 1000);
+      const hints = await this.fallbackHttp.json(`https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(q)}`, SEARCH_TTL, value => requiredArray(value), false, 1000, signal);
+      const people = submitted ? suggestedPeople(hints, q) : [];
       let ids = suggestedSubjectIds(hints).slice(0, count);
       this.options.onSearchDiagnostic?.({ stage: 'fallback', hints: hints.length, identities: ids.length });
-      if (!ids.length) {
-        const cards = await this.fallbackHttp.json(`https://www.douban.com/j/search_suggest?q=${encodeURIComponent(q)}`, SEARCH_TTL, value => requiredArray(value, 'cards'), false, 1000);
+      if (!ids.length && !people.length) {
+        const cards = await this.fallbackHttp.json(`https://www.douban.com/j/search_suggest?q=${encodeURIComponent(q)}`, SEARCH_TTL, value => requiredArray(value, 'cards'), false, 1000, signal);
         ids = suggestedSubjectIds(cards).slice(0, count);
         this.options.onSearchDiagnostic?.({ stage: 'global-fallback', hints: cards.length, identities: ids.length });
+        if (!ids.length) throw primaryError;
       }
-      if (!ids.length) throw primaryError;
-      const replies = await Promise.allSettled(ids.map(id => this.readSubject(id)));
+      const replies = await Promise.allSettled(ids.map(async id => (await this.readSubject(id, signal)).record));
       const values = replies.flatMap(reply => reply.status === 'fulfilled' ? [reply.value] : []);
-      if (!values.length) throw (replies[0] as PromiseRejectedResult).reason;
+      if (!values.length && !people.length) throw (replies[0] as PromiseRejectedResult).reason;
       for (const reply of replies) if (reply.status === 'rejected') this.diagnostic('search:subject', reply.reason);
-      return { values, warning: primaryError };
+      return { values, warning: primaryError, people };
     } catch (error) {
       if (this.searchFallbackFailure?.error === primaryError) this.searchFallbackFailure = undefined;
       throw error;
@@ -679,26 +668,40 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
       return next;
     };
     const saved = this.store.values().filter(value => Number.isFinite(score(value)));
-    const terms = vocabulary.terms(q, suggestions ? 4 : 6);
+    const terms = [...new Set([
+      ...vocabulary.terms(q, suggestions ? 4 : 6),
+      ...vocabulary.completeTerms(q, suggestions ? 4 : 6),
+    ])];
     this.options.onSearchDiagnostic?.({ stage: 'initials', vocabulary: vocabulary.size, candidates: terms.length });
-    const responses = await Promise.allSettled([q, ...terms].map(term => this.searchRows(term, count, !suggestions)));
-    const values = responses.flatMap(response => response.status === 'fulfilled' ? response.value.values.filter(value => !terms.length || Number.isFinite(score(value))) : []);
+    const queries = [q, ...terms];
+    const responses = await Promise.allSettled(queries.map(term => this.searchRows(term, count, !suggestions)));
+    const values = responses.flatMap((response, index) => {
+      if (response.status !== 'fulfilled') return [];
+      if (!terms.length || searchTopics.has(queries[index])) return response.value.values;
+      return response.value.values.filter(value => Number.isFinite(score(value)));
+    });
     this.options.onSearchDiagnostic?.({ stage: 'results', returned: values.length });
     let warning: unknown;
     for (const response of responses) warning ??= response.status === 'rejected' ? response.reason : response.value.warning;
     if (saved.length && responses.every(response => response.status === 'rejected')) this.warn({ code: 'CACHED', operation: 'search:initials', message: 'Showing saved title matches while metadata queries are unavailable', at: Date.now() });
     const merged = new Map<string, Normalized>(saved.map(value => [value.item.id, value]));
     for (const value of values) merged.set(value.item.id, value);
-    return { values: [...merged.values()].sort((a, b) => score(a) - score(b)).slice(0, suggestions ? 8 : 200), warning };
+    const primary = responses[0]?.status === 'fulfilled' ? responses[0].value : undefined;
+    return { ...primary, values: [...merged.values()].sort((a, b) => score(a) - score(b)).slice(0, suggestions ? 8 : 200), warning };
   }
   async search(query: string): Promise<MediaItem[]> {
     return (await this.searchResults(query)).items;
   }
-  async searchResults(query: string): Promise<SearchResults> {
+  async searchResults(query: string, findCredits?: FindCredits): Promise<SearchResults> {
     const q = this.searchQuery(query);
     if (!q) return { items: [] };
-    const { values, warning } = await this.searchTitlesRows(q, false);
-    return searchResponse(await this.remember(uniqueTitles(values)), warning);
+    const rows = await this.searchTitlesRows(q, false);
+    await this.store.ready;
+    const matches = await filmographySearch(q, rows, this.store.values(), this.readFilmography,
+      rows.warning ? undefined : findCredits, (name, signal) => this.searchRows(name, 50, true, 12, signal));
+    const result = searchResponse(await this.remember(uniqueTitles(matches.values)), rows.warning ?? matches.warning);
+    if (matches.actors) result.actors = matches.actors;
+    return result;
   }
   async suggest(query: string): Promise<MediaItem[]> {
     const q = this.searchQuery(query);
@@ -709,7 +712,7 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
   async titleHints(query: string): Promise<string[]> {
     const q = this.searchQuery(query);
     if (!initialQuery(q)) return [];
-    return (await this.searchTitles.load()).hints(q);
+    return (await this.searchTitles.load()).completeTerms(q);
   }
   async hotSearches(): Promise<string[]> {
     return loadHotSearches(board =>

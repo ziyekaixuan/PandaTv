@@ -770,9 +770,18 @@ test('mobile video gestures only operate in fullscreen and restore the chosen ra
   await expect(watch.locator('.player')).not.toHaveAttribute('data-mini', '')
   await press(250)
   await expect(gesture).toContainText('2×')
-  await expect(gesture).toBeHidden({ timeout: 1200 })
+  const heldAt = await currentTime()
+  // A WebView can resize for system bars or restore the base rate while the finger is still down.
+  await video.evaluate((v: HTMLVideoElement) => {
+    window.dispatchEvent(new Event('resize'))
+    v.playbackRate = 1.25
+  })
+  await page.waitForTimeout(2300)
+  expect(await currentTime() - heldAt).toBeGreaterThan(3.6)
+  await expect(gesture).toContainText('2×')
   await expect(video).toHaveJSProperty('playbackRate', 2)
   await release()
+  await expect(gesture).toBeHidden()
   await expect(video).toHaveJSProperty('playbackRate', 1.25)
   await press(100)
   await expect(gesture).toContainText('2×')
@@ -959,10 +968,20 @@ async function firstRotationLayout(page: Page, viewport: { width: number; height
   await page.evaluate(() => {
     const target = window as Window & { __pandaFirstRotation?: RotationSample }
     delete target.__pandaFirstRotation
-    window.addEventListener('resize', () => {
+    const root = document.documentElement
+    const previousWidth = root.clientWidth
+    const previousHeight = root.clientHeight
+    const capture = () => {
+      // WebKit can emit resize with the new innerWidth and the previous CSS viewport.
+      // Sample the first changed layout, even if the player is still the wrong size.
+      if (root.clientWidth === previousWidth && root.clientHeight === previousHeight) {
+        requestAnimationFrame(capture)
+        return
+      }
       const { x, y, width, height } = document.querySelector('.mobile-watch__player')!.getBoundingClientRect()
       target.__pandaFirstRotation = { x, y, width, height }
-    }, { once: true, capture: true })
+    }
+    window.addEventListener('resize', capture, { once: true, capture: true })
   })
   await page.setViewportSize(viewport)
   await expect.poll(() => page.evaluate(() => Boolean((window as Window & { __pandaFirstRotation?: RotationSample }).__pandaFirstRotation))).toBe(true)
@@ -1577,7 +1596,7 @@ test('mobile danmu runs through danmu.js and follows playback, pause, and seek',
   }
 })
 
-test('Android phone turns the app in place so fullscreen does not wait for a window rotation', async ({ page, browserName }) => {
+test('Android fullscreen switches gestures to native landscape and restores portrait without reloading the video', async ({ page, browserName }) => {
   test.skip(browserName !== 'chromium', 'Android WebView runtime')
   const portrait = { width: 390, height: 844 }
   await page.setViewportSize(portrait)
@@ -1642,9 +1661,18 @@ test('Android phone turns the app in place so fullscreen does not wait for a win
       { x: swipeX, y: picture.y + picture.height * 0.45 },
     )
     await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeCloseTo(beforeSwipe + 6, 1)
+    await page.setViewportSize({ width: portrait.height, height: portrait.width })
+    await expect(page.locator('.app')).toHaveCSS('transform', 'none')
+    await expect(video).toHaveJSProperty('clientWidth', portrait.height)
+    const landscape = (await video.boundingBox())!
+    await touchSwipe(page,
+      { x: landscape.width * 0.45, y: landscape.height / 2 },
+      { x: landscape.width * 0.25, y: landscape.height / 2 },
+    )
+    await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeCloseTo(beforeSwipe, 1)
     const timeline = watch.getByRole('slider', { name: '播放进度', exact: true })
     const track = (await timeline.boundingBox())!
-    await timeline.tap({ position: { x: track.width / 2, y: track.height * 0.75 } })
+    await timeline.tap({ position: { x: track.width * 0.75, y: track.height / 2 } })
     await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeCloseTo(22.5, 1)
     await watch.locator('.player__play').tap()
     await expect(video).toHaveJSProperty('paused', false)
@@ -1655,18 +1683,20 @@ test('Android phone turns the app in place so fullscreen does not wait for a win
     await expect(danmuPanel).toBeVisible()
     expect(await danmuPanel.evaluate(element => Boolean(element.closest('.app')))).toBe(true)
     await danmuPanel.locator('input[type="text"]').first().focus()
-    await expect.poll(() => requests).toContain('/__panda/native/fullscreen-orientation')
+    expect(requests).toEqual(['/__panda/native/fullscreen'])
     await danmuPanel.locator('.danmu-pop__close').tap()
     await expect(danmuPanel).toBeHidden()
 
     const exitAt = await video.evaluate((element: HTMLVideoElement) => element.currentTime)
     await watch.locator('.player__bar').getByRole('button', { name: '退出全屏', exact: true }).tap()
     await expect(watch).not.toHaveAttribute('data-fullscreen', '')
+    await expect(watch).toHaveAttribute('data-fullscreen-view', '')
+    await page.setViewportSize(portrait)
     await expect(watch).not.toHaveAttribute('data-fullscreen-view', '')
     await expect(watch.locator('.mobile-watch__info')).toBeVisible()
     await expect(watch.locator('.player')).toHaveAttribute('data-mini', '')
     expect(await page.locator('.app').evaluate(element => getComputedStyle(element).transform)).toBe('none')
-    expect(requests).toEqual(['/__panda/native/fullscreen', '/__panda/native/fullscreen-orientation', '/__panda/native/fullscreen'])
+    expect(requests).toEqual(['/__panda/native/fullscreen', '/__panda/native/fullscreen'])
     expect(await video.evaluate((element, previous) => element === previous, original)).toBe(true)
     expect(await watch.locator('.mobile-watch__body').evaluate(element => element.scrollTop)).toBeCloseTo(scrolled)
     await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.currentTime)).toBeGreaterThan(exitAt)
@@ -2747,35 +2777,39 @@ test('mobile startup gives a playable higher quality source time to match the re
   expect(chosen).toMatchObject({ sourceKey: 'b', quality: '1080P' })
 })
 
-test('mobile startup falls back when a successful HLS video probe has no audio playlist', async ({ page, browserName }) => {
-  const { playlist } = await mobileFixture(page, browserName === 'webkit' ? 'ios' : 'android')
-  const media = 'https://media.fixture.example.org'
-  const audioRequests: string[] = []
-  playlist.manifests.set(media + '/b.m3u8', [
-    '#EXTM3U',
-    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Stereo",DEFAULT=YES,AUTOSELECT=YES,URI="missing-audio.m3u8"',
-    '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,AUDIO="a"',
-    'video/list.m3u8',
-  ].join('\n'))
-  playlist.manifests.set(media + '/video/list.m3u8', '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nfast.ts\n#EXT-X-ENDLIST\n')
-  page.on('request', request => {
-    if (request.url() !== origin + '/__panda/fetch') return
-    const { url } = request.postDataJSON() as { url: string }
-    if (url === media + '/missing-audio.m3u8') audioRequests.push(url)
+for (const missing of ['unreachable', 'undeclared', 'empty']) {
+  test('mobile startup falls back when HLS audio is ' + missing, async ({ page, browserName }) => {
+    const { playlist } = await mobileFixture(page, browserName === 'webkit' ? 'ios' : 'android')
+    const media = 'https://media.fixture.example.org'
+    const audioRequests: string[] = []
+    playlist.manifests.set(media + '/b.m3u8', [
+      '#EXTM3U',
+      missing === 'undeclared' ? '' : '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Stereo",DEFAULT=YES,AUTOSELECT=YES,URI="missing-audio.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,AUDIO="a"',
+      'video/list.m3u8',
+    ].join('\n'))
+    playlist.manifests.set(media + '/video/list.m3u8', '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nfast.ts\n#EXT-X-ENDLIST\n')
+    if (missing === 'empty') playlist.manifests.set(media + '/missing-audio.m3u8', '#EXTM3U\n#EXT-X-ENDLIST\n')
+    page.on('request', request => {
+      if (request.url() !== origin + '/__panda/fetch') return
+      const { url } = request.postDataJSON() as { url: string }
+      if (url === media + '/missing-audio.m3u8') audioRequests.push(url)
+    })
+    await page.route('**/__panda/seg/**', async route => {
+      const url = new URL(route.request().url())
+      const upstream = new URL(Buffer.from(url.searchParams.get('u')!, 'base64url').toString())
+      if (upstream.pathname === '/a.mp4') return route.fulfill({ status: 404 })
+      if (upstream.pathname === '/fast.ts') return route.fulfill({ body: Buffer.alloc(1880, 0x47), contentType: 'video/mp2t' })
+      if (upstream.pathname === '/c.mp4') await new Promise(resolve => setTimeout(resolve, 800))
+      return route.fulfill({ body: castVideo, contentType: 'video/mp4' })
+    })
+    await openSettings(page)
+    const chosen = await page.evaluate(id => window.panda.data.playback(id, 1), work)
+    expect(chosen).toMatchObject({ sourceKey: 'c', format: 'mp4' })
+    expect(audioRequests).toHaveLength(missing === 'undeclared' ? 0 : 1)
+    expect(playlist.contents).toBe('')
   })
-  await page.route('**/__panda/seg/**', async route => {
-    const url = new URL(route.request().url())
-    const upstream = new URL(Buffer.from(url.searchParams.get('u')!, 'base64url').toString())
-    if (upstream.pathname === '/a.mp4') return route.fulfill({ status: 404 })
-    if (upstream.pathname === '/fast.ts') return route.fulfill({ body: Buffer.alloc(1880, 0x47), contentType: 'video/mp2t' })
-    if (upstream.pathname === '/c.mp4') await new Promise(resolve => setTimeout(resolve, 800))
-    return route.fulfill({ body: castVideo, contentType: 'video/mp4' })
-  })
-  await openSettings(page)
-  const chosen = await page.evaluate(id => window.panda.data.playback(id, 1), work)
-  expect(chosen).toMatchObject({ sourceKey: 'c', format: 'mp4' })
-  expect(audioRequests).toHaveLength(1)
-})
+}
 
 test('relative CMS media uses the redirected response that supplied its playback fields', async ({ page, browserName }) => {
   await mobileFixture(page, 'android')
@@ -3239,6 +3273,215 @@ test('an older mobile playback response or switch proposal cannot overwrite an a
   } finally { olderResponse.open() }
   expect(await older).toBe('b')
   expect(await page.evaluate(async id => (await window.panda.data.sources(id, 1)).current, work)).toBe('c')
+})
+
+test('title and actor searches recover a listed series when its detail endpoint is unavailable', async ({ page, browserName }) => {
+  const host = await videoHost()
+  page.once('close', host.close)
+  const { files, sources } = await mobileFixture(page, browserName === 'webkit' ? 'ios' : 'android', host.origin)
+  sources.splice(1)
+  const user = initialUserState()
+  user.settings.muted = true
+  files.set(primary, JSON.stringify(user))
+  const title = '你却爱着一个他'
+  const actor = '亚提·唐威邦帕尼特'
+  const id = '38530785'
+  const show = { id, title, type: 'tv', year: '2026', genres: ['剧情'], actors: [{ name: actor }] }
+  const another = { ...show, id: '54321', title: '另一部剧' }
+  const refresh = gate()
+  await page.route(host.origin + '/resources/play-sources.json', route => route.fulfill({ json: { ...bundledRules, sources } }))
+  await page.route(host.origin + '/__panda/seg/*', route => route.continue())
+  await page.route(host.origin + '/__panda/fetch', async route => {
+    const url = new URL(route.request().postDataJSON().url)
+    if (url.pathname.endsWith('/resources/play-sources.json')) {
+      await refresh.wait
+      return route.fulfill({ status: 503 })
+    }
+    if (url.pathname.endsWith('/search/movie')) return route.fulfill({ json: { items: [], total: 0 } })
+    if (url.pathname === '/j/subject_suggest') return route.fulfill({ json: url.searchParams.get('q') === actor ? [
+      { id: '1387823', title: actor, type: 'celebrity', url: 'https://movie.douban.com/celebrity/1387823/' },
+    ] : [] })
+    if (url.pathname.endsWith('/celebrity/1387823')) return route.fulfill({ json: { title: actor } })
+    if (url.pathname.endsWith('/celebrity/1387823/works')) return route.fulfill({ json: { total: 3, works: [
+      { roles: ['演员 (饰 Ing)'], work: show }, { roles: ['演员'], work: another },
+      { roles: ['导演'], work: { ...show, id: '456', title: '仅导演的作品', actors: [] } },
+    ] } })
+    if (url.pathname.endsWith('/tv/' + id) || url.pathname.endsWith('/tv/54321') || url.pathname.endsWith('/recommendations')) {
+      return route.fulfill({ headers: { 'X-Upstream-Status': '403' }, json: { msg: 'need_permission', code: 1000 } })
+    }
+    if (url.pathname === '/vod') return route.fulfill({ json: { list: [{
+      vod_id: '1', vod_douban_id: Number(id), vod_name: title + '泰语', vod_year: '2026', type_name: '泰国剧',
+      vod_actor: actor + ' / 配角', vod_play_from: 'fixture', vod_play_url: '第2集$https://media.fixture.example.org/a.mp4',
+    }] } })
+    return route.fallback()
+  })
+  const search = (term: string) => page.goto(host.origin + '/#/search?q=' + encodeURIComponent(term))
+  const main = page.locator('main')
+  await page.goto(host.origin + '/#/search')
+  const input = page.locator('.field__input')
+  await input.click()
+  await input.fill(title)
+  await page.getByRole('option', { name: '搜索“' + title + '”' }).tap()
+  try {
+    await expect(main.locator('.feature__title')).toHaveText(title)
+  } finally { refresh.open() }
+  await main.locator('.feature__title a').click()
+  await expect(page.locator('.watch-head__title')).toHaveText(title)
+  await expect.poll(() => page.locator('.player__video').evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0)
+  await expect(main.getByRole('alert')).toHaveCount(0)
+  await search(actor)
+  await expect(main.getByRole('link', { name: actor, exact: true })).toBeVisible()
+  await expect(main.locator('.card__title')).toHaveText([title, another.title])
+  await main.getByRole('link', { name: actor, exact: true }).click()
+  await main.locator('[data-id="db-54321"] .card__link').click()
+  await expect(page.locator('.watch-head__title')).toHaveText(another.title)
+  await search(another.title)
+  await expect(main.locator('.feature__title')).toHaveText(another.title)
+})
+
+test('mobile actor search and direct person pages recover a false-empty celebrity listing', async ({ page, browserName }) => {
+  await mobileFixture(page, browserName === 'webkit' ? 'ios' : 'android')
+  const profile = { id: '27260298', title: '成龙', subtype: 'person' }
+  const credit = { roles: ['演员'], subject: { id: '4212172', title: '十二生肖', subtype: 'movie' } }
+  const card = (id: string, title: string, line: string) => ({ target_type: 'movie', target: { id, title, card_subtitle: line } })
+  await page.route(origin + '/__panda/fetch', route => {
+    const { pathname } = new URL(route.request().postDataJSON().url)
+    if (pathname.endsWith('/search/movie')) return route.fulfill({ json: { items: [
+      card('4212172', '十二生肖', '中国香港 / 动作 / 成龙 / 成龙 权相佑'),
+      card('1400868', '警察故事', '中国香港 / 动作 / 成龙 / 成龙 林青霞'),
+      card('1298603', '望夫成龙', '中国香港 / 喜剧 / 梁家树 / 周星驰 吴君如'),
+    ] } })
+    if (pathname === '/j/subject_suggest') return route.fulfill({ json: [
+      { id: '1054531', type: 'celebrity', title: '成龙', url: 'https://movie.douban.com/celebrity/1054531/' },
+    ] })
+    if (pathname.endsWith('/celebrity/1054531/works')) return route.fulfill({ json: { total: 0, works: [] } })
+    if (pathname.endsWith('/celebrity/1054531')) return route.fulfill({ json: profile })
+    if (pathname.endsWith('/elessar/subject/27260298/')) return route.fulfill({ json: { ...profile, modules: [
+      { type: 'work_collections', payload: { collections: [{ title: '影视', total: 327, works: [credit] }] } },
+    ] } })
+    return route.fallback()
+  })
+  await page.goto(origin + '/#/search?q=' + encodeURIComponent('成龙'))
+  const main = page.locator('main')
+  await expect(main.locator('.actor-results .card__title')).toHaveText(['十二生肖', '警察故事'])
+  await expect(main.locator('.feature__title')).toHaveText('望夫成龙')
+  await expect(main.locator('[data-id="db-4212172"]')).toHaveCount(1)
+  await main.getByRole('link', { name: '全部作品' }).tap()
+  await expect(main.locator('.page__title')).toHaveText('成龙')
+  await expect(main.locator('.card__title')).toHaveText(['十二生肖', '警察故事'])
+  await page.reload()
+  await expect(main.locator('.card__title')).toHaveText(['十二生肖', '警察故事'])
+})
+
+test('person details can retry independently while the works list stays available', async ({ page, browserName }) => {
+  await mobileFixture(page, browserName === 'webkit' ? 'ios' : 'android')
+  let offline = true
+  let worksReads = 0
+  await page.route(origin + '/__panda/fetch', route => {
+    const { pathname } = new URL(route.request().postDataJSON().url)
+    if (pathname.endsWith('/celebrity/91')) {
+      if (offline) return route.fulfill({ headers: { 'X-Upstream-Status': '403' }, json: {} })
+      return route.fulfill({ json: { title: '测试演员' } })
+    }
+    if (pathname.endsWith('/celebrity/91/works')) {
+      worksReads++
+      return route.fulfill({ json: { total: 1, works: [{ work: { id: '1001', title: '回归影片', type: 'movie' } }] } })
+    }
+    return route.fallback()
+  })
+  await page.goto(origin + '/#/person/91')
+  const main = page.locator('main')
+  const retry = main.getByRole('button', { name: '重试', exact: true })
+  await expect(retry).toBeVisible()
+  await expect(main.locator('.card__title')).toHaveText('回归影片')
+  offline = false
+  await retry.click()
+  await expect(main.locator('.page__title')).toHaveText('测试演员')
+  await expect(main.locator('.card__title')).toHaveText('回归影片')
+  expect(worksReads).toBe(1)
+})
+
+test('mobile actor search can retry an unavailable credits page and an empty catalogue', async ({ page, browserName }) => {
+  await mobileFixture(page, browserName === 'webkit' ? 'ios' : 'android')
+  let offline = true
+  let emptyCatalogue = true
+  await page.route(origin + '/__panda/fetch', route => {
+    const { pathname } = new URL(route.request().postDataJSON().url)
+    if (pathname === '/vod' && emptyCatalogue) return route.fulfill({ json: { list: [] } })
+    if (pathname.endsWith('/search/movie')) return route.fulfill({ json: { items: [] } })
+    if (pathname === '/j/subject_suggest') return route.fulfill({ json: [
+      { id: '91', title: '测试演员', type: 'celebrity', url: 'https://movie.douban.com/celebrity/91/' },
+    ] })
+    if (pathname.endsWith('/celebrity/91/works')) {
+      if (offline) return route.fulfill({ headers: { 'X-Upstream-Status': '403' }, json: {} })
+      return route.fulfill({ json: { works: [{ roles: ['演员'], work: { id: '1001', title: '回归影片', type: 'movie' } }] } })
+    }
+    return route.fallback()
+  })
+  await page.goto(origin + '/#/search?q=' + encodeURIComponent('测试演员'))
+  const main = page.locator('main')
+  await expect(main.getByRole('alert')).toContainText(extra.searchIncomplete)
+  offline = false
+  await main.getByRole('button', { name: '重试', exact: true }).click()
+  await expect(main.locator('.actor-results .card__title')).toHaveText('回归影片')
+  await expect(main.getByRole('alert')).toHaveCount(0)
+  await main.locator('.actor-results .card__link').first().click()
+  const retry = page.locator('.player__center').getByRole('button', { name: '重试' })
+  await expect(retry).toBeEnabled()
+  emptyCatalogue = false
+  await retry.click()
+  await expect.poll(() => page.locator('.player__video').evaluate((v: HTMLVideoElement) => v.currentTime), { timeout: 10000 }).toBeGreaterThan(0)
+})
+
+test('mobile retains verified actor credits when title search and a suggested title fail', async ({ page, browserName }) => {
+  await mobileFixture(page, browserName === 'webkit' ? 'ios' : 'android')
+  let outage = true
+  let lookups = 0
+  await page.route(origin + '/__panda/fetch', route => {
+    const { pathname } = new URL(route.request().postDataJSON().url)
+    if (pathname === '/j/subject_suggest') {
+      lookups++
+      return route.fulfill({ json: [
+        { id: '91', title: '测试演员', type: 'celebrity', url: 'https://movie.douban.com/celebrity/91/' },
+        { id: '99', type: 'movie', url: 'https://movie.douban.com/subject/99/' },
+      ] })
+    }
+    if (pathname.endsWith('/celebrity/91/works')) return route.fulfill({ json: {
+      works: [{ roles: ['演员'], work: { id: '1001', title: '回归影片', type: 'movie' } }],
+    } })
+    if (pathname.endsWith('/search/movie') && !outage) return route.fulfill({ json: { items: [] } })
+    if (pathname.endsWith('/search/movie') || pathname.endsWith('/movie/99')) {
+      return route.fulfill({ headers: { 'X-Upstream-Status': '403' }, json: {} })
+    }
+    return route.fallback()
+  })
+  await page.goto(origin + '/#/search?q=' + encodeURIComponent('测试演员'))
+  const main = page.locator('main')
+  await expect(main.locator('.actor-results .card__title')).toHaveText('回归影片')
+  await expect(main.locator('.search-warning')).toContainText(extra.partialSearch)
+  expect(lookups).toBe(1)
+  outage = false
+  await main.locator('.search-warning').getByRole('button', { name: '重试' }).click()
+  await expect(main.locator('.search-warning')).toHaveCount(0)
+  await expect(main.locator('.actor-results .card__title')).toHaveText('回归影片')
+})
+
+test('animated films with an unnumbered feature keep single-film playback', async ({ page, browserName }) => {
+  await mobileFixture(page, browserName === 'webkit' ? 'ios' : 'android')
+  await page.route(origin + '/__panda/fetch', route => {
+    const url = new URL(route.request().postDataJSON().url)
+    if (url.pathname.endsWith('/movie/1001')) return route.fulfill({ json: {
+      id: '1001', title: '回归影片', type: 'movie', year: '2023', genres: ['动画'],
+    } })
+    if (url.pathname === '/vod') return route.fulfill({ json: { list: [{
+      vod_id: '1', vod_name: '回归影片', vod_year: '2023', vod_play_from: 'fixture',
+      vod_play_url: '正片$https://media.fixture.example.org/a.mp4',
+    }] } })
+    return route.fallback()
+  })
+  await openSettings(page)
+  expect(await page.evaluate(id => window.panda.data.availability(id), work)).toEqual({})
+  expect(await page.evaluate(id => window.panda.data.playback(id, 1), work)).toMatchObject({ format: 'mp4' })
 })
 
 test('mobile search distinguishes an outage, incomplete results and a successful empty search', async ({ page, browserName }) => {
@@ -3784,6 +4027,34 @@ test('phone search keeps recent terms and returns to the search home after conse
   await back.tap()
   await expect(page).toHaveURL(/#\/$/)
   await expect(navigation).toBeVisible()
+})
+
+test('tablet search back returns to the originating page once', async ({ page, browserName }) => {
+  await page.setViewportSize({ width: 1143, height: 686 })
+  await mobileFixture(page, browserName === 'webkit' ? 'ipados' : 'android')
+  await page.goto(origin + '/#/')
+  await page.locator('a.tablet-rail__item[href="#/channel/tv"]').tap()
+  await expect(page).toHaveURL(origin + '/#/channel/tv')
+  const input = page.getByRole('combobox', { name: '搜索' })
+  await input.tap()
+  await input.fill('回归')
+  await input.press('Enter')
+  await expect(page).toHaveURL(origin + '/#/search?q=' + encodeURIComponent('回归'))
+  await expect(page.locator('.feature__title')).toHaveText('回归影片')
+  expect(await page.evaluate(() => window.__pandaHandleBack?.())).toBe('back')
+  await expect(page).toHaveURL(origin + '/#/channel/tv')
+  await expect(page.locator('main.search-home')).toHaveCount(0)
+  await expect(input).toHaveValue('')
+  await input.tap()
+  await input.fill('回归')
+  await input.press('Enter')
+  await expect(page).toHaveURL(origin + '/#/search?q=' + encodeURIComponent('回归'))
+  await expect(page.locator('.feature__title')).toHaveText('回归影片')
+  await page.locator('.tablet-topbar__row').getByRole('button', { name: '返回', exact: true }).tap()
+  await expect(page).toHaveURL(origin + '/#/channel/tv')
+  await expect(page.locator('main.search-home')).toHaveCount(0)
+  await expect(input).toHaveValue('')
+  await expect(page.locator('.tablet-categories')).toBeVisible()
 })
 
 test('tablet home keeps the anime ranking and its scores available across rotation', async ({ page, browserName }) => {

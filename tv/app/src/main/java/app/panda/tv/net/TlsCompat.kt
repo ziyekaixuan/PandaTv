@@ -17,7 +17,7 @@ import javax.net.ssl.X509TrustManager
 
 /**
  * Bundles current Mozilla root CAs alongside the system TrustStore and enforces TLS 1.2+
- * in-place on Android 5.1 (API 22), returning the Conscrypt socket unwrapped so SNI stays intact.
+ * in-place on Android 5.x, returning the Conscrypt socket unwrapped so SNI stays intact.
  */
 object TlsCompat {
     @Volatile

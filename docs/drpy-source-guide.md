@@ -5,7 +5,7 @@
 | 你手头的内容 | 从这里开始 |
 | --- | --- |
 | 已写好的脚本或远程 JS 直链 | [导入与验证](#导入与验证) |
-| 想看选集如何传给 `lazy` | [厂长资源](../resources/drpy/changzhang.js) 传播放页 URL，[爱看](../resources/drpy/ikanpp.js) 传编码后的多字段数据 |
+| 想看选集如何传给 `lazy` | [厂长资源](../resources/drpy/changzhang.js) 传播放页 URL，[爱看](../resources/drpy/ikanpp.js) 传编码后的多字段数据，[懂片帝](../resources/drpy/dongpiandi.js) 带 HMAC-SHA256 签名请求头且仅返回官方线路 |
 | 搜索结果是 HTML 页面 | [html.js](../resources/drpy/templates/html.js) 按 CSS 选择器提取影片和选集 |
 | 搜索接口返回 JSON | [api.js](../resources/drpy/templates/api.js) 按字段路径取值，按接口组织选集 |
 
@@ -163,7 +163,7 @@ return { parse: 0, url: media.url, type: media.type, header: media.headers || {}
 
 客户端会将脚本存入单站配置的 `ext.script`，通过 `assets://panda/drpy.js` 运行。旧版保存的 JSON 配置可继续使用。仓库保留两份单站 JSON 供旧版使用。
 
-内置「爱看（官方）」的规则见 [ikanpp.js](../resources/drpy/ikanpp.js)。修改 `scriptFile` 对应的源码，在 [official-routes.json](../resources/drpy/official-routes.json) 中递增 `version`，保留 `key` 和 `groupId`。「厂长资源」是按需导入的独立样本，修改 [changzhang.js](../resources/drpy/changzhang.js) 后用同一命令生成单站 JSON。在仓库根目录运行以下命令。
+内置「爱看（官方）」的规则见 [ikanpp.js](../resources/drpy/ikanpp.js)。修改 `scriptFile` 对应的源码，在 [official-routes.json](../resources/drpy/official-routes.json) 中递增 `version`，保留 `key` 和 `groupId`。「厂长资源」和「懂片帝」是按需导入的独立样本，修改 [changzhang.js](../resources/drpy/changzhang.js) 或 [dongpiandi.js](../resources/drpy/dongpiandi.js) 后用同一命令生成单站 JSON。在仓库根目录运行以下命令。
 
 ```sh
 npm run export:drpy

@@ -20,8 +20,9 @@ import { MobilePlayerPicker } from './MobilePlayerPicker'
 import { DanmuOverlay } from './DanmuOverlay'
 import { AirPlayCasting, DlnaCasting } from './PlayerCasting'
 import { usePlayerGestures } from './player-gestures'
-import { playerPointerRatio } from './player-coordinates'
+import { isPlayerRotated, playerPointerRatio } from './player-coordinates'
 import { useFullscreenLayout } from './fullscreen-layout'
+import { coverZoomFor, MIN_VIDEO_ZOOM, videoFrameStyle, type PinchTarget, type VideoFitMode } from './video-frame'
 import { countBlockedDanmu } from './danmu-engine'
 import { errorText, useCatalogueRevision, useNotify, useRemote, useUser } from './state'
 import { back, dismissBackLayer, episodePath, go, useBackHandler } from './router'
@@ -45,6 +46,11 @@ const RESOLVE_TRIES = 2
 const RESOLVE_AGAIN_MS = 800
 const AUTO_LINE = '@automatic'
 const SPEED_ITEMS = SPEEDS.map(value => ({ value, label: speedLabel(value) }))
+const PICTURE_ITEMS: { value: VideoFitMode; label: string }[] = [
+  { value: 'contain', label: extra.pictureContain },
+  { value: 'cover', label: extra.pictureCover },
+  { value: 'fill', label: extra.pictureFill },
+]
 const FINAL_ANSWERS: string[] = [extra.sourceUnavailable, extra.drpyAccessDenied, extra.drpyMissingDetail, extra.episodeLoginRequired,
   extra.noEpisode, extra.notFound, extra.invalidInput, extra.unsupportedPlayback, extra.linesExhausted, extra.customRouteNoneEnabled]
 const finalAnswer = (error: unknown) => error instanceof Error && FINAL_ANSWERS.includes(error.message)
@@ -287,6 +293,8 @@ function PlayerMedia({
   const startupWatch = useRef<StartupWatchdog | null>(null)
   const [quality, setQuality] = useState<Quality>(sessionPreferences.quality ?? state.settings.quality)
   const [speed, setSpeed] = useState<Speed>(activeSpeed.current)
+  const [videoFitMode, setVideoFitMode] = useState<VideoFitMode>(sessionPreferences.videoFitMode ?? 'contain')
+  const [videoZoom, setVideoZoom] = useState(MIN_VIDEO_ZOOM)
   const [volume, setVolumeState] = useState(state.settings.volume)
   // Fullscreen swipe brightness, 0..1 mapped to filter 0.2..1.5 (default 1.0).
   const [brightness, setBrightness] = useState((1 - 0.2) / 1.3)
@@ -1455,29 +1463,68 @@ function PlayerMedia({
     if (v && appleMobile) v.setAttribute('webkit-playsinline', 'true')
   }, [appleMobile])
 
+  useEffect(() => {
+    setVideoZoom(MIN_VIDEO_ZOOM)
+  }, [item.id, requested, episodeKey, fullscreenView])
+
+  const changeVideoFitMode = (mode: VideoFitMode) => {
+    sessionPreferences.videoFitMode = mode
+    setVideoFitMode(mode)
+    setVideoZoom(MIN_VIDEO_ZOOM)
+    const label = mode === 'contain' ? extra.pictureContain : mode === 'cover' ? extra.pictureCover : extra.pictureFill
+    showOsd('fullscreen', label)
+  }
+
+  const currentEffectiveZoom = () => {
+    if (videoZoom > MIN_VIDEO_ZOOM) return videoZoom
+    if (videoFitMode !== 'cover') return MIN_VIDEO_ZOOM
+    const element = video.current
+    if (!element) return MIN_VIDEO_ZOOM
+    const bounds = element.getBoundingClientRect()
+    const rotated = isPlayerRotated(element)
+    return coverZoomFor(rotated ? bounds.height : bounds.width, rotated ? bounds.width : bounds.height, element.videoWidth, element.videoHeight)
+  }
+
+  const applyPinch = (target: PinchTarget, commit: boolean) => {
+    if (target.snapped === 'contain') {
+      setVideoZoom(MIN_VIDEO_ZOOM)
+      setVideoFitMode('contain')
+      if (commit) {
+        sessionPreferences.videoFitMode = 'contain'
+        showOsd('fullscreen-exit', extra.pictureRestored)
+      }
+      return
+    }
+    if (target.snapped === 'cover') {
+      setVideoZoom(MIN_VIDEO_ZOOM)
+      setVideoFitMode('cover')
+      if (commit) {
+        sessionPreferences.videoFitMode = 'cover'
+        showOsd('fullscreen', extra.pictureFilled)
+      }
+      return
+    }
+    setVideoFitMode('contain')
+    setVideoZoom(target.scale)
+    if (commit) {
+      showOsd('fullscreen', fmt(extra.pictureZoomLabel, { percent: Math.round(target.scale * 100) }))
+    }
+  }
+
   const hide = () => {
     clearTimeout(idleTimer.current)
     setIdle(true)
   }
   const gestures = usePlayerGestures({
     video, idle: hideControls, enabled: activeGestures && ready && !casting && !danmuOpen && !panelOpen && !error,
+    zoomEnabled: activeFullscreenGestures && ready && !casting && !danmuOpen && !panelOpen && !error,
+    currentZoom: currentEffectiveZoom,
     onToggle: play, onSeek: seekTo, onReveal: wake, onHide: hide,
+    onPinchChange: target => applyPinch(target, false),
+    onPinchEnd: target => applyPinch(target, true),
     vertical: activeFullscreenGestures, volume, brightness,
     onVolume: value => setVolume(value), onBrightness: setBrightness,
   })
-  useEffect(() => {
-    if (!mobileFullscreen) return
-    const onFocus = (event: FocusEvent) => {
-      const target = event.target
-      if (!(target instanceof HTMLElement)) return
-      const inputType = target instanceof HTMLInputElement ? target.type : ''
-      const needsKeyboard = target.tagName === 'TEXTAREA' || target.isContentEditable ||
-        (target.tagName === 'INPUT' && ['text', 'search', 'email', 'url', 'tel', 'password'].includes(inputType))
-      if (needsKeyboard) void window.panda.window.requestNativeFullscreenOrientation?.().catch(() => {})
-    }
-    document.addEventListener('focusin', onFocus)
-    return () => document.removeEventListener('focusin', onFocus)
-  }, [mobileFullscreen])
   const legacyTouch = mobile && typeof window.PointerEvent === 'undefined'
   const onVideoClick = (event: React.MouseEvent<HTMLVideoElement>) => {
     // Releasing a fullscreen hold after Back can still synthesize a click on
@@ -1597,6 +1644,20 @@ function PlayerMedia({
       onChange={changeLine} onOpenChange={onPickerOpenChange}>{extra.line}</MobilePlayerPicker>
     : <SelectMenu className="btn btn--ghost" label={extra.line} side="top" portalContainer={appHost}
       value={lineValue} items={lineItems} onChange={changeLine}>{extra.line}</SelectMenu>) : null
+  const pictureButtonLabel = videoZoom > MIN_VIDEO_ZOOM
+    ? `${Math.round(videoZoom * 100)}%`
+    : videoFitMode === 'contain' ? extra.pictureSize : videoFitMode === 'cover' ? extra.pictureCover : extra.pictureFill
+  const picturePicker = mobileFullscreen && !mini ? (legacyTouch
+    ? <SelectMenu className="btn btn--ghost" label={extra.pictureSize} side="top" portalContainer={appHost}
+      value={videoZoom > MIN_VIDEO_ZOOM ? 'contain' : videoFitMode} items={PICTURE_ITEMS} onChange={changeVideoFitMode}>{pictureButtonLabel}</SelectMenu>
+    : <MobilePlayerPicker compact label={extra.pictureSize} value={videoZoom > MIN_VIDEO_ZOOM ? 'contain' : videoFitMode} items={PICTURE_ITEMS}
+      onChange={changeVideoFitMode} onOpenChange={onPickerOpenChange}>{pictureButtonLabel}</MobilePlayerPicker>) : null
+  const frameStyle = videoFrameStyle(videoFitMode, videoZoom, Boolean(mobileFullscreen && !mini))
+  const pinchText = gestures.zooming
+    ? gestures.zooming.snapped === 'contain' ? extra.pictureRestored
+      : gestures.zooming.snapped === 'cover' ? extra.pictureFilled
+        : fmt(extra.pictureZoomLabel, { percent: Math.round(gestures.zooming.scale * 100) })
+    : undefined
   const shade = <div className="player__shade" />
   const showingSourceNotice = sourceNotice === noticeKey && !error && !casting
   const mobileError = mobile && Boolean(error)
@@ -1607,14 +1668,14 @@ function PlayerMedia({
   }
   return <Dialog.Root open={!legacyPicker && panelOpen} onOpenChange={legacyPicker ? undefined : setPanelOpen}><Shell className="player" ref={root} data-embedded={dataAttr(embedded)} data-mini={dataAttr(mini)} data-paused={dataAttr(paused)} data-waiting={dataAttr(busy && !error)} data-error={dataAttr(error)} data-casting={dataAttr(casting)} data-idle={dataAttr(hideControls)}
     data-up-next={dataAttr(mini && upNext !== null && !panelOpen)}
-    data-choosing-episode={dataAttr(mobile && panelOpen)} data-gesturing={dataAttr(mobile && (gestures.boosting || gestures.preview || dragPosition !== null))}
+    data-choosing-episode={dataAttr(mobile && panelOpen)} data-gesturing={dataAttr(mobile && (gestures.boosting || gestures.preview || gestures.zooming || dragPosition !== null))}
     onPointerDown={mobile ? undefined : wake} onFocus={wake} onKeyDown={wake}>
     <video className="player__video" ref={video} playsInline preload="auto" crossOrigin="anonymous" poster={embedded ? undefined : (item.backdrop ?? undefined)}
-      style={brightness === (1 - 0.2) / 1.3 ? undefined : { filter: `brightness(${0.2 + brightness * 1.3})` }}
+      style={{ ...frameStyle, ...(brightness === (1 - 0.2) / 1.3 ? {} : { filter: `brightness(${0.2 + brightness * 1.3})` }) }}
       onPointerDownCapture={() => { inlinePress.current = mini }}
       {...(activeGestures ? gestures.handlers : {})} onContextMenu={mobile ? event => event.preventDefault() : undefined}
       onClick={onVideoClick} onDoubleClick={mobile ? undefined : toggleFullscreen} />
-    <img className="player__handoff" ref={handoff} alt="" aria-hidden="true" />
+    <img className="player__handoff" ref={handoff} style={frameStyle} alt="" aria-hidden="true" />
     {mobileError && <MediaImage className="player__error-art" src={item.backdrop ?? item.poster} />}
     {mobile && shade}
     <DanmuOverlay videoRef={video} comments={danmuData?.comments} enabled={danmuEnabled && !error && !casting} options={danmuOptions} mobile={mobile} mini={mini} avoidNotice={showingSourceNotice} />
@@ -1640,13 +1701,16 @@ function PlayerMedia({
         onActive={setCasting} onUrl={(source, url) => changeAirPlayAddress.current?.(source, url) ?? false}
         onToggle={play} onSeek={seekTo} />}
     </header>
-    {!casting && !gestures.preview && <div className="player__center">
+    {!casting && !gestures.preview && !gestures.zooming && <div className="player__center">
       <button className="player__bigplay" aria-label={t.player.play} tabIndex={-1} onClick={play} disabled={!ready}><Icon name="play" /></button>
       {busy && !error && <span className="spinner" role="status" aria-label={extra.loading} />}
       {error ? <PlaybackError error={error} retry={() => retry()} lines={lines} onChangeLine={changeLine} portalContainer={appHost} /> : null}
     </div>}
-    {gestures.boosting || gestures.preview ? <div className="player__gesture" data-speed={dataAttr(gestures.boosting && !gestures.preview)} role="status">
-      {gestures.preview && 'adjust' in gestures.preview ? <>
+    {gestures.boosting || gestures.preview || gestures.zooming ? <div className="player__gesture" data-speed={dataAttr(gestures.boosting && !gestures.preview && !gestures.zooming)} role="status">
+      {gestures.zooming ? <>
+        <Icon name={gestures.zooming.snapped === 'contain' ? 'fullscreen-exit' : 'fullscreen'} />
+        <span>{pinchText}</span>
+      </> : gestures.preview && 'adjust' in gestures.preview ? <>
         <Icon name={gestures.preview.adjust === 'volume' ? 'volume' : 'eye'} />
         <span>{gestures.preview.adjust === 'volume' ? '音量' : '亮度'} {Math.round(gestures.preview.value * 100)}%</span>
       </> : gestures.preview ? <>
@@ -1735,6 +1799,7 @@ function PlayerMedia({
           : <Dialog.Trigger className="btn btn--ghost player__episodes">{t.player.episodes}</Dialog.Trigger>)}
         {!mini && speedPicker}
         {!mini && qualityPicker}
+        {!mini && picturePicker}
         {!mini && linePicker}
         {!embedded && document.pictureInPictureEnabled && <IconButton name="pip" label={t.player.pip} onClick={() => void pip()} disabled={!ready} side="top" />}
         <IconButton className="player__fullscreen" name={showExitFullscreen ? 'fullscreen-exit' : 'fullscreen'}

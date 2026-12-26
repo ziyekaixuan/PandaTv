@@ -882,6 +882,30 @@
     white-space: nowrap;
   }
 
+  .actor-results {
+    margin-bottom: var(--sp-8);
+  }
+
+  .actor-results__title {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    margin: 0 var(--gutter) var(--sp-4);
+    font-size: var(--fs-18);
+    overflow-wrap: anywhere;
+  }
+
+  .actor-results__title span {
+    color: var(--c-text-2);
+    font-size: var(--fs-14);
+    font-weight: normal;
+  }
+
+  .actor-results__title .text-btn {
+    margin-left: auto;
+  }
+
   /* ── 推荐条：搜索结果里的「最佳匹配」 ── */
   .feature {
     display: grid;

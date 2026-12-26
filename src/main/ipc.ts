@@ -236,14 +236,18 @@ async function invokeDataImpl(method: string, args: unknown[], services: Service
       services.libraryRequests?.delete(request)
       return
     }
-    case 'data.search': return data.search(string(args[0]))
-    case 'data.searchResults': return data.searchResults(string(args[0]))
+    case 'data.search':
+    case 'data.searchResults': {
+      const result = await data.searchResults(string(args[0]), (query, signal) => playback.findCredits(query, signal))
+      return method === 'data.search' ? result.items : result
+    }
     case 'data.titleHints': return data.titleHints(string(args[0]))
     case 'data.suggest': return data.suggest(string(args[0]))
     case 'data.hotSearches': return data.hotSearches()
     case 'data.availability': {
+      if (args[3] !== undefined && typeof args[3] !== 'boolean') return invalid()
       const item = await data.subject(id(args[0]))
-      return playback.availability(item, hints(data, item.id), args[1] === undefined ? undefined : number(args[1]), episodeKey(args[2]))
+      return playback.availability(item, hints(data, item.id), args[1] === undefined ? undefined : number(args[1]), episodeKey(args[2]), args[3])
     }
     case 'data.playback':
     case 'data.retryPlayback':

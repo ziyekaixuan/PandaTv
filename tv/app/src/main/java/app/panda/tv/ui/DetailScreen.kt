@@ -162,7 +162,7 @@ class DetailScreen(ctx: Context, nav: Navigator, private val id: String, saved: 
         }
     }
 
-    private fun loadAvailability(item: MediaItem) {
+    private fun loadAvailability(item: MediaItem, userRetry: Boolean = false) {
         availabilityJob?.cancel()
         loadedRouteVersion = nav.app.playback.routeVersion
         if (item.type == MediaType.MOVIE) {
@@ -177,7 +177,7 @@ class DetailScreen(ctx: Context, nav: Navigator, private val id: String, saved: 
             try {
                 val hints = nav.app.douban.workHints(item.id)
                 for (complete in listOf(false, true)) {
-                    val avail = nav.app.playback.availability(item, hints, complete)
+                    val avail = nav.app.playback.availability(item, hints, complete, userRetry = userRetry && !complete)
                     coroutineContext.ensureActive()
                     if (destroyed || detailItem?.id != item.id) return@launch
                     if (complete && availability == avail) continue
@@ -229,7 +229,7 @@ class DetailScreen(ctx: Context, nav: Navigator, private val id: String, saved: 
         val retry = Theme.pillButton(ctx, Copy.Action.RETRY, padH = 14, padV = 6).apply {
             setOnClickListener {
                 playBtn?.requestFocus()
-                detailItem?.let { loadAvailability(it) }
+                detailItem?.let { loadAvailability(it, userRetry = true) }
             }
         }
         row.addView(retry, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {

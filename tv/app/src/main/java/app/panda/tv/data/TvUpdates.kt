@@ -16,7 +16,14 @@ data class TvRelease(val version: String, val page: String, val asset: TvUpdateA
 object TvUpdates {
     private const val REPOSITORY = "https://github.com/7788dev/PandaTv"
     private const val RELEASES = "https://api.github.com/repos/7788dev/PandaTv/releases"
-    private val downloadPrefixes = listOf("https://gh-proxy.com/", "")
+    internal val downloadPrefixes = listOf(
+        "https://gh-proxy.org/",
+        "https://hk.gh-proxy.com/",
+        "https://edgeone.gh-proxy.com/",
+        "https://ghfast.top/",
+        "https://gh-proxy.com/",
+        "",
+    )
     private const val PAGE_SIZE = 30
     private val apk = Regex("""^Panda-TV-(\d{1,6}\.\d{1,6}\.\d{1,6})\.apk$""")
     private val releaseTag = Regex("[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")

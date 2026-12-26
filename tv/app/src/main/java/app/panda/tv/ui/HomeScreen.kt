@@ -79,6 +79,7 @@ class HomeScreen(ctx: Context, nav: Navigator, saved: android.os.Bundle? = null)
     private var heroId = saved?.getString("heroId")
     private var restoreShelf = saved?.getString("shelf")
     private var lastShelf: String? = null
+    private var loadedDomestic: Boolean? = null
 
     override fun saveRoute() = super.saveRoute().apply {
         putString("shelf", restoreShelf ?: if (visible) homeAdapter.keyAt(homeList.selectedPosition) else lastShelf)
@@ -101,7 +102,13 @@ class HomeScreen(ctx: Context, nav: Navigator, saved: android.os.Bundle? = null)
 
     override fun onShown() {
         visible = true
-        if (feed != null) refreshContinue()
+        val domestic = nav.app.userStore.get().settings.homeDomestic
+        if (loadedDomestic != null && loadedDomestic != domestic) {
+            feed = null
+            load()
+        } else if (feed != null) {
+            refreshContinue()
+        }
         startHeroAutoCycle()
     }
 
@@ -142,9 +149,11 @@ class HomeScreen(ctx: Context, nav: Navigator, saved: android.os.Bundle? = null)
     private fun load() {
         loadJob?.cancel()
         showLoading()
+        val domestic = nav.app.userStore.get().settings.homeDomestic
+        loadedDomestic = domestic
         loadJob = scope.launch {
             try {
-                val initial = nav.app.douban.home { updated ->
+                val initial = nav.app.douban.home(domesticOnly = domestic) { updated ->
                     scope.launch {
                         if (!destroyed) {
                             feed = updated
@@ -611,6 +620,26 @@ class HomeScreen(ctx: Context, nav: Navigator, saved: android.os.Bundle? = null)
             root.addView(head)
             rowGrid.adapter = cardsAdapter
             root.addView(rowFrame)
+            moreBtn.setOnKeyListener { _, keyCode, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> true
+                    KeyEvent.KEYCODE_DPAD_DOWN -> rowGrid.requestFocus()
+                    else -> false
+                }
+            }
+            rowGrid.setOnKeyInterceptListener { event ->
+                if (event.action == KeyEvent.ACTION_DOWN &&
+                    event.keyCode == KeyEvent.KEYCODE_DPAD_UP &&
+                    moreBtn.visibility == View.VISIBLE &&
+                    cardsAdapter.itemCount > 0 &&
+                    rowGrid.selectedPosition == cardsAdapter.itemCount - 1
+                ) {
+                    moreBtn.requestFocus()
+                } else {
+                    false
+                }
+            }
         }
 
         fun bindShelf(shelf: Shelf.RowShelf) {

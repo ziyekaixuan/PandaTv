@@ -267,6 +267,7 @@ it('initials are real query hints with correct Chinese numeric and polyphonic ma
     expect(index.hints(input)[0]).toBe(title)
     expect(index.score(title, input)).toBeLessThan(index.score(title + '剧场版', input))
   }
+  expect(index.completeTerms('nqaz')[0]).toBe('你却爱着一个他泰语')
   expect(index.hints('Interstellar')).toEqual([])
   expect(suggestedSubjectIds([
     { id: '41', type: 'movie', url: 'https://movie.douban.com/subject/41/' },

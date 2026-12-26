@@ -89,8 +89,9 @@ object PublicNetwork {
         val words = parseIpv6(ip) ?: return false
         val first = words[0]
         val mapped = (0..4).all { words[it] == 0 } && words[5] == 0xffff
+        val translated = (0..3).all { words[it] == 0 } && words[4] == 0xffff && words[5] == 0
         val nat64 = first == 0x64 && words[1] == 0xff9b && (2..5).all { words[it] == 0 }
-        if (mapped || nat64) {
+        if (mapped || translated || nat64) {
             val embedded = listOf(words[6] shr 8, words[6] and 255, words[7] shr 8, words[7] and 255).joinToString(".")
             return isPublicAddress(embedded, allowFakeIp)
         }

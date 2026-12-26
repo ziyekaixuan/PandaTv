@@ -7,6 +7,7 @@ const manifestUrl = new URL('official-routes.json', root)
 const manifest = JSON.parse((await readFile(manifestUrl, 'utf8')).replace(/^\uFEFF/, ''))
 const examples = [
   { key: 'changzhang', name: '厂长资源', type: 3, api: 'assets://panda/drpy.js', scriptFile: 'changzhang.js' },
+  { key: 'dongpiandi', name: '懂片帝', type: 3, api: 'assets://panda/drpy.js', scriptFile: 'dongpiandi.js' },
 ]
 const encode = value => JSON.stringify(value, null, 2) + '\n'
 const outputs = new Map()

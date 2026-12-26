@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { extra } from '../src/copy.extra'
 import * as network from '../src/main/playback/network'
-import { checkUpdate, cleanupUpdateCache, downloadUpdate, installerArgs, launchUpdateInstaller, matchDesktopAssetVersion } from '../src/main/updates'
+import { checkUpdate, cleanupUpdateCache, DOWNLOAD_PREFIXES, downloadUpdate, installerArgs, launchUpdateInstaller, matchDesktopAssetVersion } from '../src/main/updates'
 
 const reply = (value: unknown) => ({ text: JSON.stringify(value), url: new URL('https://api.github.com') })
 const asset = (name: string, state = 'uploaded', size = 100) => ({ name, state, size })
@@ -61,16 +61,17 @@ it('only offers accelerated download for an asset whose URL and digest come from
   await expect(checkUpdate('1.1.5', '', 'win32')).rejects.toThrow(extra.updateFailed)
 })
 
-it('falls back from the mirror to the official file after a bad hash', async () => {
-  const mirror = `https://gh-proxy.com/${origin}`
-  const open = vi.spyOn(network, 'openPublic')
-    .mockResolvedValueOnce(stream(mirror, Buffer.alloc(content.length)))
-    .mockResolvedValueOnce(stream(origin, content))
+it('falls back across acceleration mirrors to the official file after bad hashes', async () => {
+  const expectedUrls = DOWNLOAD_PREFIXES.map(prefix => `${prefix}${origin}`)
+  const open = vi.spyOn(network, 'openPublic').mockImplementation(async url => {
+    const target = String(url)
+    return stream(target, target === origin ? content : Buffer.alloc(content.length))
+  })
   const directory = mkdtempSync(join(tmpdir(), 'panda-update-'))
   try {
     const destination = join(directory, name)
     await downloadUpdate(verified, destination)
-    expect(open.mock.calls.map(([url]) => url)).toEqual([mirror, origin])
+    expect(open.mock.calls.map(([url]) => url)).toEqual(expectedUrls)
     expect(readFileSync(destination)).toEqual(content)
     expect(readdirSync(directory)).toEqual([name])
   } finally { rmSync(directory, { recursive: true, force: true }) }

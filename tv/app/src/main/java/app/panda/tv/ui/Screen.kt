@@ -20,6 +20,7 @@ interface Navigator {
     fun openChannel(type: MediaType)
     fun openMe()
     fun openSearch(initialQuery: String? = null)
+    fun openSearchResults(query: String)
     fun openSettings()
     fun updateFontSize(size: TvFontSize)
     fun openAboutDocument(document: AboutDocument)

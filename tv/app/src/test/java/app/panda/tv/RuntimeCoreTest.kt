@@ -115,6 +115,13 @@ class RuntimeCoreTest {
         assertFalse(PublicNetwork.isPublicAddress("10.0.0.1", allowFakeIp = true))
         assertFalse(PublicNetwork.isPublicAddress("198.18.0.1", allowFakeIp = false))
         assertTrue(PublicNetwork.isPublicAddress("198.18.0.1", allowFakeIp = true))
+        assertTrue(PublicNetwork.isPublicAddress("::ffff:0:808:808"))
+        assertFalse(PublicNetwork.isPublicAddress("::ffff:0:c612:c"))
+        assertFalse(PublicNetwork.isPublicAddress("::ffff:0:c0a8:1", allowFakeIp = true))
+        assertFalse(PublicNetwork.isPublicAddress("::ffff:1:c612:c", allowFakeIp = true))
+        val translated = java.net.InetAddress.getByName("::ffff:0:c612:c")
+        val ipv4 = java.net.InetAddress.getByName("198.18.0.12")
+        assertEquals(listOf(ipv4, translated), PublicNetwork.checkedAddresses("media.example.org", listOf(translated, ipv4)))
         assertTrue(PublicNetwork.isPublicAddress("223.5.5.5", allowFakeIp = false))
         assertFalse(PublicNetwork.isPublicAddress("::1", allowFakeIp = true))
 

@@ -11,6 +11,7 @@ const listeners = new Set<() => void>()
 const leaving = new Set<() => void>()
 type BackHandler = () => boolean
 const backHandlers: BackHandler[] = []
+type BackOptions = { searchLanding?: boolean }
 let observedHash = location.hash
 function parseRoute(hash: string) {
   const route = (hash || '#/').slice(1)
@@ -62,10 +63,10 @@ export function dismissBackLayer() {
   return false
 }
 
-export function handleBack(): 'handled' | 'back' | 'exit' {
+export function handleBack({ searchLanding = false }: BackOptions = {}): 'handled' | 'back' | 'exit' {
   if (dismissBackLayer()) return 'handled'
   if (parseRoute(location.hash).path !== '/') {
-    back('/')
+    back('/', { searchLanding })
     return 'back'
   }
   return 'exit'
@@ -81,9 +82,9 @@ export function go(path: string, { replace = false }: { replace?: boolean } = {}
   } else location.hash = hash
 }
 
-export function back(fallback = '/') {
+export function back(fallback = '/', { searchLanding = false }: BackOptions = {}) {
   const { path, query } = parseRoute(location.hash)
-  if (path === '/search' && query.get('q')?.trim()) go('/search', { replace: true })
+  if (searchLanding && path === '/search' && query.get('q')?.trim()) go('/search', { replace: true })
   else if (index > 0) history.back()
   else go(fallback, { replace: true })
 }

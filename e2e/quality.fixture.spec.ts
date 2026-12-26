@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test'
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { choose, clickPlayerControl, clickPlayerLocator, contrast, fixtureDesktop, openFixturePlayer, playing, resize, screenshot, windowScreenshot } from './quality-desktop'
+import { fixtureSourceRules } from './quality-network'
 import { fmt, t } from '../src/contract/copy'
 import { extra } from '../src/copy.extra'
 
@@ -1014,6 +1015,48 @@ test('real HLS decoding completes episode source seek exit and resume transition
   writeFileSync(join(dir, 'playback-cycle.json'), JSON.stringify({ history, quality: await page.locator('.player__video').evaluate(v => ({ frames: (v as HTMLVideoElement).getVideoPlaybackQuality().totalVideoFrames, dropped: (v as HTMLVideoElement).getVideoPlaybackQuality().droppedVideoFrames })) }, null, 2))
 })
 
+test('desktop resolves missing titles through a public credit and lists actor sources on demand', async () => {
+  const { page, dir, network } = desktop
+  // The first lookup reads the installed manifest while the CDN refresh is pending.
+  writeFileSync(join(dir, 'user-data', 'default-sources-v1.json'), JSON.stringify(fixtureSourceRules))
+  const input = page.locator('.field__input')
+  await input.fill('失联剧集')
+  await page.getByRole('option', { name: '搜索“失联剧集”' }).waitFor()
+  await input.press('ArrowDown')
+  await input.press('Enter')
+  await page.locator('.feature__title a').click()
+  expect(network.calls.some(call => call.host === 'b.catalog.qa.example.org' && call.q === '失联剧集')).toBe(true)
+  await expect(page.locator('.detail__title')).toHaveText('失联剧集')
+  await expect(page.locator('main').getByRole('alert')).toHaveCount(0)
+  await input.fill('测试演员')
+  await input.press('Enter')
+  await expect(page.locator('main').getByRole('link', { name: '测试演员', exact: true })).toHaveAttribute('href', '#/person/991')
+  await expect(page.locator('.actor-results .card__title')).toHaveText('失联剧集')
+  await screenshot(page, join(dir, 'actor-sources.png'))
+  await page.locator('main').getByRole('link', { name: '测试演员', exact: true }).click()
+  await expect(page.locator('.page__head--person')).toContainText(extra.personInfoUnavailable)
+  await expect(page.locator('main .card__title')).toHaveText('失联剧集')
+  await page.locator('main .card__link').first().click()
+  await expect(page.locator('.detail__title')).toHaveText('失联剧集')
+  await expect(page.locator('.ep').first()).toHaveAttribute('href', '#/play/db-2991/1')
+})
+
+test('desktop actor source retry refreshes an empty catalogue immediately', async () => {
+  const { page, network } = desktop
+  network.state.emptyCatalogue = true
+  const input = page.locator('.field__input')
+  await input.fill('测试演员')
+  await input.press('Enter')
+  await page.locator('.actor-results .card__link').first().click()
+  await expect(page.locator('.detail__title')).toHaveText('失联剧集')
+  await page.locator('.detail__actions a.btn--primary').click()
+  const retry = page.locator('.player__center').getByRole('button', { name: '重试' })
+  await expect(retry).toBeEnabled()
+  network.state.emptyCatalogue = false
+  await retry.click()
+  await expect.poll(() => page.locator('.player__video').evaluate((v: HTMLVideoElement) => v.currentTime), { timeout: 10000 }).toBeGreaterThan(0)
+})
+
 test('partial search crosses the desktop bridge and retry keeps the selected results on screen', async () => {
   const { page, network } = desktop
   network.state.searchUnavailable = true
@@ -1048,7 +1091,7 @@ test('offline metadata becomes an actionable error and retry returns results wit
   await screenshot(page, join(dir, 'search-recovered.png'))
 })
 
-test('search dismissal restores the submitted query and result navigation reuses one history entry', async () => {
+test('search dismissal restores the submitted query and one back returns to the previous page', async () => {
   const { app, page } = desktop
   if (process.platform === 'win32') {
     await resize(app, 720, 480)
@@ -1081,16 +1124,31 @@ test('search dismissal restores the submitted query and result navigation reuses
   expect(await page.evaluate(() => history.length)).toBe(entries)
   const back = page.locator('.topbar__back')
   await back.click()
-  await expect(page).toHaveURL(/#\/search$/)
+  await expect(page).not.toHaveURL(/#\/search/)
+  await expect(page.locator('.hero__title')).toBeVisible()
+  await expect(page.locator('main.search-home')).toHaveCount(0)
+  await expect(panel).not.toHaveAttribute('data-open')
   await expect(input).toHaveValue('')
-  const home = page.locator('main.search-home')
-  await expect(home.locator('.search__chips a')).toHaveText(['回归剧集', '回归'])
-  await home.getByRole('link', { name: '回归', exact: true }).click()
+  await expect(back).toHaveCount(0)
+
+  await page.locator('nav.nav a[href="#/channel/movie"]').click()
+  await expect(page).toHaveURL(/#\/channel\/movie$/)
+  await expect(page.locator('.page__title')).toHaveText('电影')
+  await page.keyboard.press('Control+k')
+  await input.fill('回归')
+  await input.press('Enter')
+  await expect(page.locator('.feature__title')).toHaveText('回归剧集')
+  await page.locator('.feature__title a').click()
+  await expect(page).toHaveURL(/#\/detail\/db-2001$/)
+  await expect(page.locator('.detail__title')).toHaveText('回归剧集')
+  await page.locator('.topbar__back').click()
+  await expect(page).toHaveURL(/#\/search\?q=/)
   await expect(page.locator('.feature__title')).toHaveText('回归剧集')
   await back.click()
-  await expect(home.getByText('最近搜索')).toBeVisible()
-  await back.click()
-  await expect(page.locator('.hero__title')).toBeVisible()
+  await expect(page).toHaveURL(/#\/channel\/movie$/)
+  await expect(page.locator('.page__title')).toHaveText('电影')
+  await expect(page.locator('main.search-home')).toHaveCount(0)
+  await expect(input).toHaveValue('')
 })
 
 test('search suggestions modal cancellation and favorite state use real IPC and persist across reload', async () => {

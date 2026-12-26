@@ -97,8 +97,14 @@ object Copy {
     object Search {
         const val PLACEHOLDER = "搜索片名、导演、演员"
         const val LABEL = "搜索"
+        const val IME_UNAVAILABLE = "系统输入法不可用，请用遥控器输入拼音或首字母"
         const val RECENT = "最近搜索"
         const val HOT = "热搜"
+        const val SUGGESTIONS = "搜索建议"
+        const val MORE_INPUT = "继续输入片名或首字母"
+        const val EDIT = "修改搜索"
+        const val ANIMATED_SERIES = "动画剧集"
+        const val ANIMATED_FILM = "动画电影"
         const val RESULTS = "搜索结果"
         const val PARTIAL = "部分搜索结果未能加载"
         const val EMPTY = "没有找到相关内容"
@@ -209,7 +215,7 @@ object Copy {
     }
 
     object Extra {
-        const val SEARCH_INITIALS_PLACEHOLDER = "片名、拼音或首字母"
+        const val SEARCH_INITIALS_PLACEHOLDER = "片名、演员、拼音或首字母"
         const val LOADING = "加载中"
         const val LOAD_MORE = "加载更多"
         const val SAVE_ERROR = "保存失败"

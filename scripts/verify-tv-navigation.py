@@ -73,14 +73,19 @@ def main():
             h.key("dpad_down", wait=.35)
         raise AssertionError("D-pad Down did not enter the movie grid")
 
+    def top_row(cards):
+        first_y = min(c["bounds"][1] for c in cards)
+        return [c for c in cards if abs(c["bounds"][1] - first_y) < 20]
+
     def round_trip(name, fast=False, column=0):
         initial = enter_grid()
+        if column is None:
+            column = len(top_row(initial["cards"])) - 1
         for _ in range(column):
             h.key("dpad_right", wait=.2)
         initial = snapshot(name + "-first", capture=True)
-        first_y = min(c["bounds"][1] for c in initial["cards"])
-        first_row = [c for c in initial["cards"] if abs(c["bounds"][1] - first_y) < 20]
-        has_later_row = any(c["bounds"][1] > first_y + 20 for c in initial["cards"])
+        first_row = top_row(initial["cards"])
+        has_later_row = len(initial["cards"]) > len(first_row)
         first_titles = {c["title"] for c in first_row}
         expected_card = next(c for c in first_row if c["focused"])
         expected_title = expected_card["title"]
@@ -100,7 +105,7 @@ def main():
         down = snapshot(name + "-down", capture=True)
         assert focus_in_grid(down), "D-pad Down unexpectedly left the movie grid"
         if not has_later_row:
-            # Live title search often returns a single six-column row. Still
+            # Live title search can return a single row. Still
             # test the real first-row/header boundary and focus restoration;
             # there is no second row to use as a scroll fixture.
             trace = [down["focus"]]
@@ -168,16 +173,14 @@ def main():
         d(className="android.widget.EditText").set_text(query)
         h.focus_search_submit(d)
         h.key("enter", wait=.5)
-        h.wait_for(d, lambda ns: not h.has_keypad(ns) and sum(n["focusable"] and n["cy"] > 250 for n in ns) >= 6, timeout=30)
+        h.wait_for(d, lambda ns: any(card["focused"] for card in h.search_cards(ns)), timeout=30)
         time.sleep(.4)
 
     def search_person():
         open_search("刘德华")
         record("搜索结果回顶", lambda: round_trip("搜索结果回顶"))
-        record("搜索末行保持列", lambda: round_trip("搜索末行保持列", fast=True, column=5))
-        # Switch the same live Search screen to the subject used to enter its
-        # detail and actor-work pages. Direct text setup does not replace the
-        # renderer or its navigation path.
+        record("搜索末行保持列", lambda: round_trip("搜索末行保持列", fast=True, column=None))
+        h.edit_search(d)
         d(className="android.widget.EditText").set_text("三体")
         h.focus_search_submit(d)
         h.key("enter", wait=.5)

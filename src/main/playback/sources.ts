@@ -26,7 +26,8 @@ export function desktopSourceRules(userDir: string, bundledPath: string, updated
   const explicit = process.env.PANDA_SOURCE_CONFIG
   if (explicit) {
     let rules: Promise<SourceRules> | undefined
-    return { load: () => rules ??= readFile(explicit, 'utf8').then(parseSourceRules).catch(error => { rules = undefined; throw error }) }
+    const load = () => rules ??= readFile(explicit, 'utf8').then(parseSourceRules).catch(error => { rules = undefined; throw error })
+    return { load, loadForSuggestions: load }
   }
   const cachePath = join(userDir, SOURCE_RULES_CACHE + '.json')
   return new RemoteSourceRules({

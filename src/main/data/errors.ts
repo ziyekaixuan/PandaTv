@@ -14,6 +14,7 @@ export class DataError extends Error {
     public readonly code: DataErrorCode,
     message: string,
     public readonly retryable = false,
+    public readonly status?: number,
   ) {
     super(message)
     this.name = 'DataError'

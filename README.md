@@ -32,7 +32,7 @@
 | Debian / Ubuntu · x64 | `Panda-<版本>-linux-amd64.deb` | 使用包管理器或 `sudo apt install ./文件名.deb` |
 | Android 手机、平板 · 7.0+ | `Panda-Android-<版本>.apk` | 直接安装，自动适配横竖屏 |
 | iPhone、iPad · 15.0+ | `Panda-iOS-<版本>-unsigned.ipa` | 通用未签名包，需自签或使用 AltStore、SideStore 等侧载 |
-| Android TV、机顶盒 · 5.1+ | `Panda-TV-<版本>.apk` | 用电视文件管理器或 `adb install` 安装 |
+| Android TV、机顶盒 · 5.0+ | `Panda-TV-<版本>.apk` | ARM 32/64 位通用包，用电视文件管理器或 `adb install` 安装 |
 
 <details>
 <summary><strong>安装校验、macOS 首次启动与更新</strong></summary>
@@ -116,7 +116,9 @@
 
 ### Android TV
 
-用遥控器输入 `LBXX` 或 `labixiaoxin` 都能查找《蜡笔小新》。左右切换频道，按确定键多选类型、地区和年份，按返回键收起筛选。开屏按确定键可跳过动画，启动音效可在「设置 → 显示与声音」关闭。
+用遥控器输入 `LBXX` 或 `labixiaoxin`，右侧首条建议是「蜡笔小新」。输入 `MW`、`MV` 或 `manwei` 可搜索「漫威」。选中搜索框按确定键可调出输入法输入中文。选中建议按确定键，或按键盘上的「搜索」进入结果页。完整片名优先，动画剧集和动画电影可分别筛选。选中作品按确定键打开详情，按返回键回到刚才的位置。
+
+左右切换频道，按确定键多选类型、地区和年份，按返回键收起筛选。开屏按确定键可跳过动画，启动音效可在「设置 → 显示与声音」关闭。
 
 | 高清剧照与首页推荐 | 频道菜单 |
 | :---: | :---: |
@@ -197,7 +199,7 @@ bash ios/ci/package.sh release/ios
 </details>
 
 <details>
-<summary><strong>Android TV · API 22+</strong></summary>
+<summary><strong>Android TV · API 21+</strong></summary>
 
 环境要求：**Node.js 24**、**JDK 21**、**Android SDK Platform 37** 与 **Build Tools 37.0.0**。
 

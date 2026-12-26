@@ -1,10 +1,12 @@
 import type { Quality, Settings, Speed } from '../contract/types'
+import type { VideoFitMode } from './video-frame'
 
 /** A player's temporary choices survive episodes, until the viewer explicitly saves a new default. */
 export class PlaybackPreferences {
   speed?: Speed
   activeSpeed?: Speed
   quality?: Quality
+  videoFitMode?: VideoFitMode
   private defaultQuality?: Quality
   private defaultSpeed?: Speed
 

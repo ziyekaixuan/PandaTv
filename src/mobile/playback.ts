@@ -4,7 +4,7 @@ import { extra } from '../copy.extra'
 import type { Availability, PlaybackRuntimeRules, PlaySources } from '../shared/api'
 import { customLines, needsCustomDetail, readCustomCatalogue, readCustomDetail, resolveCustomEpisode } from '../shared/custom-catalogue'
 import { headersForTarget } from '../shared/custom-route-address'
-import { checkRoutePool, enabledSources, isCustomSource, routeUrl, type RoutePool } from '../shared/custom-routes'
+import { checkRoutePool, enabledSources, isCustomSource, RouteHttpError, routeUrl, type RoutePool } from '../shared/custom-routes'
 import type { PlaybackRouteSource } from '../shared/playback-routes'
 import { hlsChapters } from '../shared/playback-chapters'
 import { hlsAttributes, hlsFirstByteRange, hlsRangeOffset } from '../shared/hls'
@@ -12,6 +12,7 @@ import { sha256Hex } from '../shared/hash'
 import { EMPTY_SOURCE_RULES } from '../shared/source-rules'
 import {
   hasEpisodeNumber,
+  catalogueCredits,
   classifySourceType,
   hlsPlaylistDuration,
   manifestVariants,
@@ -118,9 +119,9 @@ const CATALOGUE_WEAK_GRACE_MS = 2_500
 const CATALOGUE_UPDATE_MS = 250
 const CATALOGUE_TIMEOUT_MS = 9_000
 const CATALOGUE_CONCURRENCY = 6
-// The built-in DRPY spider performs several sequential requests (search, detail, session, play)
-// on a phone connection; a tight budget made it lose the priority race to third-party lines.
-const BUILTIN_DRPY_CATALOGUE_WAIT_MS = 12_000
+// Give the preferred catalogue a head start. Slow searches still feed the live line list.
+const BUILTIN_DRPY_CATALOGUE_WAIT_MS = 7_000
+const BACKUP_PROBE_DELAY_MS = 3_000
 const BUILTIN_DRPY_PROBE_MS = 12_000
 const BUILTIN_DRPY_CANDIDATE_PROBE_MS = 10_000
 const STARTUP_PROBE_MS = 9_000
@@ -208,9 +209,14 @@ class TransientMediaProbeError extends Error {
   constructor() { super(extra.sourceUnavailable) }
 }
 
+function transientStatus(status: number) {
+  return status === 408 || status === 429 || status >= 500 && status < 600
+}
+
 function transientFailure(error: unknown) {
+  if (error instanceof RouteHttpError) return transientStatus(error.status)
   return error instanceof TransientMediaProbeError || (error instanceof Error &&
-    /网络请求失败|请求超时|片源响应超时|HTTP (?:408|429|5\d\d)|Failed to fetch|timed out|timeout|connection reset|network (?:error|request failed)/i.test(error.message))
+    /网络请求失败|请求超时|片源响应超时|HTTP (?:408|429|5\d\d)|Failed to fetch|timed out|timeout|connection reset|unexpected end of stream|network (?:error|request failed)/i.test(error.message))
 }
 
 async function probeMedia(option: PreparedOption, signal: AbortSignal) {
@@ -224,7 +230,7 @@ async function probeMedia(option: PreparedOption, signal: AbortSignal) {
   let complete = false
   try {
     if (!response.ok || !reader) {
-      if (response.status === 408 || response.status === 429 || response.status >= 500) throw new TransientMediaProbeError()
+      if (transientStatus(response.status)) throw new TransientMediaProbeError()
       throw new Error(extra.sourceUnavailable)
     }
     const length = response.headers.has('Content-Encoding') ? NaN : Number(response.headers.get('Content-Length') ?? NaN)
@@ -275,6 +281,9 @@ function selectedMaster(manifest: { text: string; url: URL }, picked: { url: str
     if (!HLS_RENDITION_TYPES.includes(type) || !group || stream.get(type) !== group) return []
     return [{ attributes, type, uri: attributes.get('URI')?.slice(1, -1) }]
   })
+  for (const type of ['AUDIO', 'VIDEO']) {
+    if (stream.has(type) && !renditions.some(track => track.type === type)) throw new Error(extra.sourceUnavailable)
+  }
   if (!renditions.length) return undefined
   return { base: manifest.url, stream, renditions, headers: lines.filter(line =>
     /^#EXT-X-(?:VERSION:|INDEPENDENT-SEGMENTS$|START:|SESSION-KEY:)/.test(line)) }
@@ -335,6 +344,20 @@ export class MobilePlaybackService {
     return enabledSources((await this.sourceRules.load()).sources).map(source => source.name)
   }
 
+  async findCredits(query: string, signal: AbortSignal) {
+    const pool = await this.updateSourcePool()
+    if (!pool.builtInEnabled) return []
+    const rules = await consume(this.sourceRules.loadForSuggestions(), signal)
+    checkRoutePool(pool)
+    const credits = await catalogueCredits(rules.sources, query, async url => {
+      const res = await proxyFetch(url.href, { headers: PLAYBACK_HEADERS, timeoutMs: 2500, publicOnly: true, signal })
+      if (res.status < 200 || res.status >= 300) throw new RouteHttpError(res.status)
+      return res.text
+    })
+    checkRoutePool(pool)
+    return credits
+  }
+
   private calibration(): Promise<MobilePlaybackCalibration> {
     this.runtimeRulesFlight ??= fetch('./resources/rule-calibration.json').then(async response => {
       if (!response.ok) throw new Error(extra.sourceUnavailable)
@@ -383,7 +406,7 @@ export class MobilePlaybackService {
       url.searchParams.set('ac', 'detail')
       url.searchParams.set(param, value)
       const res = await proxyFetch(url.href, { headers: PLAYBACK_HEADERS, timeoutMs: 6500, publicOnly: true, signal })
-      if (res.status < 200 || res.status >= 300) throw new Error(extra.sourceUnavailable)
+      if (res.status < 200 || res.status >= 300) throw new RouteHttpError(res.status)
       return JSON.parse(res.text) as { list?: RawVod[] }
     }
     try {
@@ -446,7 +469,7 @@ export class MobilePlaybackService {
     const expires = performance.now() + CATALOGUE_TIMEOUT_MS
     const budget = custom ? undefined : deadline(pool.signal, CATALOGUE_TIMEOUT_MS)
     const signal = budget?.signal ?? pool.signal
-    const queue = sources.map(source => ({ source, term: 0 }))
+    const queue: Array<{ source: PlaySource; term: number; retryTerm?: number }> = sources.map(source => ({ source, term: 0 }))
     const found = new Map<PlaySource, Candidate[]>()
     const catalogueFailures = new Set<PlaySource>()
     let next = 0, failed = false
@@ -454,7 +477,7 @@ export class MobilePlaybackService {
     const worker = async () => {
       while (next < queue.length && !signal.aborted) {
         const index = next++
-        const { source, term } = queue[index]!
+        const { source, term, retryTerm } = queue[index]!
         // Leave time for the remaining default catalogues even if every active request hangs.
         const waves = Math.ceil((sources.length - index) / CATALOGUE_CONCURRENCY)
         const siteBudget = isJsPluginSource(source) ? JS_PLUGIN_CATALOGUE_TIMEOUT_MS : CATALOGUE_TIMEOUT_MS
@@ -463,8 +486,11 @@ export class MobilePlaybackService {
         try {
           const requestSignal = slice?.signal ?? signal
           let result = await this.querySource(source, rules, item, hints, terms[term]!, requestSignal)
-          if (isDrpy(source) && !result.items.length && result.transient && !result.issue && !requestSignal.aborted) {
-            result = await this.querySource(source, rules, item, hints, terms[term]!, requestSignal)
+          // Try alternate names before repeating at most one failed query per site.
+          const retry = retryTerm ?? (result.transient ? term : undefined)
+          const hasAlias = term + 1 < terms.length
+          if (retry !== undefined && !hasAlias && !result.items.length && !result.issue && !requestSignal.aborted) {
+            result = await this.querySource(source, rules, item, hints, terms[retry]!, requestSignal)
           }
           failed ||= result.failed
           if (result.failed && !signal.aborted) catalogueFailures.add(source)
@@ -473,8 +499,8 @@ export class MobilePlaybackService {
             onAnswer(result.items)
           } else if (result.issue) {
             issues.push(result.issue)
-          } else if (term + 1 < terms.length) {
-            queue.push({ source, term: term + 1 })
+          } else if (hasAlias) {
+            queue.push({ source, term: term + 1, retryTerm: retry })
           }
         } finally { slice?.dispose() }
       }
@@ -496,7 +522,7 @@ export class MobilePlaybackService {
     if (!pool.builtInEnabled && !pool.sources.length) throw new Error(extra.customRouteNoneEnabled)
     const cached = this.catalogues.get(id)
     const staleRules = pool.builtInEnabled && this.sourceRules.usingFallback
-    if (cached && (!retry || (!cached.failed && !cached.complete && !staleRules))) return cached
+    if (cached && (!retry || (cached.items.length && !cached.failed && !cached.complete && !staleRules))) return cached
     if (retry) this.catalogues.delete(id)
     const inflight = this.catalogueFlights.get(id)
     if (inflight) return inflight
@@ -509,7 +535,7 @@ export class MobilePlaybackService {
       }) : Promise.resolve(EMPTY_SOURCE_RULES)
       const [item] = await Promise.all([this.douban.subject(id), this.loadState()])
       const meta = this.douban.getMetadata(id)
-      const single = item.type === 'movie'
+      const single = (meta?.kind ?? item.type) === 'movie'
       const hints: WorkHints = {
         single,
         aliases: meta?.aliases,
@@ -688,9 +714,9 @@ export class MobilePlaybackService {
     } finally { unsubscribe() }
   }
 
-  async availability(id: string, preferredEpisode?: number, episodeKey?: string): Promise<Availability> {
+  async availability(id: string, preferredEpisode?: number, episodeKey?: string, userRetry = false): Promise<Availability> {
     const pool = await this.updateSourcePool()
-    const catalogue = await this.catalogue(id, pool)
+    const catalogue = await this.catalogue(id, pool, userRetry)
     checkRoutePool(pool)
     let result: Catalogue = catalogue
     let available = this.catalogueAvailability(result)
@@ -842,7 +868,7 @@ export class MobilePlaybackService {
       })
       // Older WebViews can complete a fetch after its signal has been aborted.
       checkAbort(requestSignal)
-      if (res.status === 408 || res.status === 429 || res.status >= 500) throw new TransientMediaProbeError()
+      if (transientStatus(res.status)) throw new TransientMediaProbeError()
       if (res.status < 200 || res.status >= 300 || !res.text.trimStart().startsWith('#EXTM3U')) throw new Error(extra.sourceUnavailable)
       return { text: res.text, url: mediaAddress(res.url || url) }
     }
@@ -869,10 +895,8 @@ export class MobilePlaybackService {
         sorted[sorted.length - 1] ??
         sorted[0]!
       chosenQuality = picked.quality ?? chosenQuality
-      if (manifest.text.includes('#EXT-X-MEDIA:')) {
-        const master = selectedMaster(manifest, picked)
-        if (master) masters.push(master)
-      }
+      const master = selectedMaster(manifest, picked)
+      if (master) masters.push(master)
       manifest = await readManifest(picked.url)
     }
 
@@ -893,7 +917,11 @@ export class MobilePlaybackService {
       if (!task && tracks.size + masters.length + 1 < 32) {
         const limit = optional ? deadline(publishSignal, OPTIONAL_TRACK_TIMEOUT_MS) : undefined
         task = readManifest(address, limit?.signal ?? publishSignal)
-          .then(track => ({ text: rewritePlaylist(mediaPlaylist(track.text), track.url, wrapMedia) }))
+          .then(track => {
+            const text = mediaPlaylist(track.text)
+            if (!/^\s*#EXTINF:/m.test(text) || !/^[ \t]*[^#\s]/m.test(text)) return undefined
+            return { text: rewritePlaylist(text, track.url, wrapMedia) }
+          })
           .catch(() => undefined)
           .finally(() => limit?.dispose())
         tracks.set(address, task)
@@ -928,16 +956,20 @@ export class MobilePlaybackService {
         })))
         checkAbort(publishSignal)
 
-        let localPlaylistUrl = await registerPlaylist(rewritten, publishSignal)
-        for (const master of selected.reverse()) {
+        // Reject unusable variants before consuming any of the native playlist slots.
+        const playable = selected.map(master => {
           const available = master.renditions.filter(rendition => !rendition.uri || rendition.track)
           for (const type of HLS_RENDITION_TYPES) {
             if (!master.renditions.some(rendition => rendition.type === type) || available.some(rendition => rendition.type === type)) continue
             if (type === 'AUDIO' || type === 'VIDEO') throw new Error(extra.sourceUnavailable)
             master.stream.delete(type)
           }
-          if (!available.length) continue
-          const trackLines = await Promise.all(available.map(async ({ attributes, track }) => {
+          return { ...master, renditions: available }
+        })
+        let localPlaylistUrl = await registerPlaylist(rewritten, publishSignal)
+        for (const master of playable.reverse()) {
+          if (!master.renditions.length) continue
+          const trackLines = await Promise.all(master.renditions.map(async ({ attributes, track }) => {
             if (track) {
               track.local ??= registerPlaylist(track.text, publishSignal)
               attributes.set('URI', `"${await track.local}"`)
@@ -991,8 +1023,8 @@ export class MobilePlaybackService {
   }
 
   private async probeStartup(options: ResolvedOption[], quality: Quality, pool: RoutePool, signal: AbortSignal,
-    workId: string, episode: number, loginRequired: Set<string>, onCatalogue?: (catalogue: Catalogue) => ResolvedOption[],
-    config: { preferSourcePriority?: boolean; budgetMs?: number } = {}): Promise<Playback | undefined> {
+    workId: string, episode: number, loginRequired: Set<string>, tried: Set<string>, onCatalogue?: (catalogue: Catalogue) => ResolvedOption[],
+    config: { preferSourcePriority?: boolean; budgetMs?: number; takeBackup?: () => ResolvedOption | undefined } = {}): Promise<Playback | undefined> {
     const preferSourcePriority = config.preferSourcePriority ?? false
     const budgetMs = config.budgetMs ?? startupProbeMs(onCatalogue ? pool.sources : options.map(option => option.source))
     if (budgetMs <= 0) return undefined
@@ -1011,14 +1043,17 @@ export class MobilePlaybackService {
       : new Promise<void>(resolve => { changeWake = resolve })
     const ready: Array<{ source: PlaySource; prepared: PreparedOption; score: DeliveryScore; elapsed: number }> = []
     const enough = Math.min(qualityRank[quality], qualityRank['1080P'])
-    const probeCandidate = async (candidate: ResolvedOption) => {
+    const deferredRetries = new Set<ResolvedOption>()
+    const probeCandidate = async (candidate: ResolvedOption, backup: boolean) => {
+      const drpy = isDrpy(candidate.source)
+      const native = needsNativePlugin(candidate.source)
       const timeout = preferSourcePriority
         ? Math.min(candidateProbeMs(candidate.source), BUILTIN_DRPY_CANDIDATE_PROBE_MS)
         : candidateProbeMs(candidate.source)
       let attempt = deadline(budget.signal, timeout)
       const started = performance.now()
       try {
-        for (let trial = 0; trial < 2; trial++) {
+        for (let trial = deferredRetries.has(candidate) ? 1 : 0; trial < 2; trial++) {
           const finishProbe = beginPlaybackMetric('probe', { workId, episode, sourceKey: candidate.source.key })
           let finishSegment: ReturnType<typeof beginPlaybackMetric> | undefined
           let failureKind: FailureKind = 'probe'
@@ -1045,19 +1080,30 @@ export class MobilePlaybackService {
               loginRequired.add(candidate.source.key)
               break
             }
-            const retryable = attempt.signal.aborted ? !preferSourcePriority && options.length === 1 : transientFailure(error)
-            if (trial === 0 && !budget.signal.aborted && isDrpy(candidate.source) && retryable) {
-              attempt.dispose()
-              attempt = deadline(budget.signal, timeout)
+            const retryable = attempt.signal.aborted
+              ? !preferSourcePriority && !native && (!drpy || options.length === 1)
+              : transientFailure(error)
+            if (trial === 0 && !budget.signal.aborted && retryable) {
+              // Try fresh lines before repeating ordinary probes, within the same startup budget.
+              if (!preferSourcePriority && !drpy && !native) {
+                deferredRetries.add(candidate)
+                break
+              }
+              // Count an expired native capability and resolve a fresh one immediately.
+              if (native) this.recordResult(candidate.source.key, false, workId, episode, undefined, undefined, failureKind)
+              if (drpy) {
+                attempt.dispose()
+                attempt = deadline(budget.signal, timeout)
+              }
               continue
             }
             if (!budget.signal.aborted && !attempt.signal.aborted) this.recordResult(candidate.source.key, false, workId, episode, undefined, undefined, failureKind)
-            // A native capability can expire while its first segment is requested. Resolve it
-            // once more within this same deadline before cooling the line for later requests.
-            if (trial > 0 || attempt.signal.aborted || !needsNativePlugin(candidate.source) || !(error instanceof TransientMediaProbeError)) break
+            break
           }
         }
       } finally {
+        // A cancelled speculative probe still gets its regular turn after the priority window.
+        if (backup && !attempt.signal.aborted) tried.add(candidate.candidateId)
         attempt.dispose()
       }
     }
@@ -1069,14 +1115,17 @@ export class MobilePlaybackService {
     const busy = new Set<string>()
     const running = new Set<Promise<void>>()
     const runningPriority = new Map<Promise<void>, number>()
+    let backupAllowed = false
     const fillSlots = () => {
       while (running.size < 3 && !budget.signal.aborted) {
         const index = pending.findIndex(option => !busy.has(option.source.key) && !loginRequired.has(option.source.key))
-        if (index < 0) break
-        const candidate = pending.splice(index, 1)[0]!
+        if (index < 0 && !backupAllowed) break
+        const candidate = index >= 0 ? pending.splice(index, 1)[0] : config.takeBackup?.()
+        if (!candidate) break
+        if (index < 0) backupAllowed = false
         const key = candidate.source.key
         if (isJsPluginSource(candidate.source)) busy.add(key)
-        const task = probeCandidate(candidate).finally(() => {
+        const task = probeCandidate(candidate, index < 0).finally(() => {
           // Direct files are ready to publish. Avoid starting another visitor
           // session on the same site during the picture-quality grace period.
           if (!ready.some(row => row.source.key === key && row.prepared.format === 'mp4')) busy.delete(key)
@@ -1085,23 +1134,38 @@ export class MobilePlaybackService {
           notifyChange()
         })
         running.add(task)
-        runningPriority.set(task, candidate.source.priority)
+        if (isBuiltinDrpy(candidate.source)) runningPriority.set(task, candidate.source.priority)
       }
     }
+    // Keep the preferred probe alive, but let one direct line use a free slot if it stalls.
+    // Both probes share the same publication path, so only the winner registers a playlist.
+    const backupTimer = config.takeBackup && setTimeout(() => {
+      if (budget.signal.aborted || ready.length) return
+      backupAllowed = true
+      fillSlots()
+    }, BACKUP_PROBE_DELAY_MS)
     const runProbes = async () => {
       const enqueueMatches = (id: string) => {
-        if (!onCatalogue || id !== workId || budget.signal.aborted) return
+        if (id !== workId || budget.signal.aborted) return
         const updated = this.catalogues.get(id)
-        if (updated) pending.push(...onCatalogue(updated))
+        if (updated && onCatalogue) pending.push(...onCatalogue(updated))
         fillSlots()
       }
-      const unsubscribe = onCatalogue && this.onCatalogueUpdate(enqueueMatches)
-      try {
-        if (onCatalogue) enqueueMatches(workId)
-        else fillSlots()
+      const drain = async () => {
         while (running.size) {
           await Promise.race(running)
           fillSlots()
+        }
+      }
+      const unsubscribe = (onCatalogue || config.takeBackup) && this.onCatalogueUpdate(enqueueMatches)
+      try {
+        if (onCatalogue) enqueueMatches(workId)
+        else fillSlots()
+        await drain()
+        if (!ready.length && deferredRetries.size && !budget.signal.aborted) {
+          pending.push(...deferredRetries)
+          fillSlots()
+          await drain()
         }
       } finally {
         unsubscribe?.()
@@ -1117,12 +1181,13 @@ export class MobilePlaybackService {
         let seen = changeVersion
         while (!budget.signal.aborted) {
           checkRoutePool(pool)
-          ready.sort((a, b) => b.source.priority - a.source.priority || compareDelivery(b.score, a.score) || a.elapsed - b.elapsed)
+          ready.sort((a, b) => Number(isBuiltinDrpy(b.source)) - Number(isBuiltinDrpy(a.source)) ||
+            b.source.priority - a.source.priority || compareDelivery(b.score, a.score) || a.elapsed - b.elapsed)
           const top = ready[0]
           if (top) {
             const higherPending = pending.some(option => !loginRequired.has(option.source.key) && option.source.priority > top.source.priority)
             const higherRunning = [...runningPriority.values()].some(priority => priority > top.source.priority)
-            if (!higherPending && !higherRunning) {
+            if (!isBuiltinDrpy(top.source) || (!higherPending && !higherRunning)) {
               ready.shift()
               try {
                 const playback = await this.publishOption(top.prepared, budget.signal)
@@ -1172,6 +1237,7 @@ export class MobilePlaybackService {
       return undefined
     } finally {
       budget.dispose()
+      clearTimeout(backupTimer)
       clearTimeout(betterPicture)
     }
   }
@@ -1303,7 +1369,6 @@ export class MobilePlaybackService {
   }
 
   private async resolveEpisode(id: string, episode: number, options: ResolveOptions, pool: RoutePool, keep?: string): Promise<Playback> {
-    const resolvedAt = performance.now()
     let catalogue = await this.catalogue(id, pool, options.userRetry)
     checkRoutePool(pool)
     const { from, quality } = options
@@ -1315,8 +1380,7 @@ export class MobilePlaybackService {
       checkRoutePool(pool)
     }
     if (!from && !keep && catalogue.builtinDrpy && pool.sources.some(source => isBuiltinDrpy(source) && eligibleSource(source))) {
-      const waitUntil = Math.min(catalogue.builtinDrpy.waitUntil, resolvedAt + BUILTIN_DRPY_CATALOGUE_WAIT_MS + BUILTIN_DRPY_PROBE_MS)
-      const waitMs = waitUntil - performance.now()
+      const waitMs = catalogue.builtinDrpy.waitUntil - performance.now()
       if (waitMs > 0) {
         const wait = deadline(pool.signal, waitMs)
         try {
@@ -1365,9 +1429,13 @@ export class MobilePlaybackService {
             for (const opt of added) tried.add(opt.candidateId)
             return added
           } : undefined
+          const takeBackup = preferSourcePriority ? () => {
+            const current = this.catalogues.get(id) ?? result
+            return untried(forEpisode(current)).find(option => !isCustomSource(option.source))
+          } : undefined
           try {
-            return await this.probeStartup(candidates, quality, pool, budget.signal, id, episode, loginRequired, onCatalogue,
-              { preferSourcePriority, budgetMs: budgetMs ?? limitMs })
+            return await this.probeStartup(candidates, quality, pool, budget.signal, id, episode, loginRequired, tried, onCatalogue,
+              { preferSourcePriority, budgetMs: budgetMs ?? limitMs, takeBackup })
           } catch (error) {
             checkRoutePool(pool)
             if (!budget.signal.aborted) lastError = error
@@ -1392,7 +1460,10 @@ export class MobilePlaybackService {
         const attempt = deadline(budget.signal, candidateProbeMs(opt.source))
         const started = performance.now()
         try {
-          const prepared = await this.prepareOption(opt, quality, pool, attempt.signal)
+          const prepared = await this.prepareOption(opt, quality, pool, attempt.signal).catch(error => {
+            if (attempt.signal.aborted || !transientFailure(error)) throw error
+            return this.prepareOption(opt, quality, pool, attempt.signal)
+          })
           const playback = await this.publishOption(prepared, attempt.signal)
           checkRoutePool(pool)
           this.recordResult(opt.source.key, true, id, episode, playback, performance.now() - started)

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'vitest'
+import { createHmac } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { newQuickJSAsyncWASMModuleFromVariant, newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core'
 import RELEASE_ASYNC from '@jitl/quickjs-wasmfile-release-asyncify'
@@ -177,6 +178,112 @@ for (const sync of [false, true]) test(`the 厂长资源 example passes the sele
   expect(await resolveCustomEpisode(source, episodes[1]!, read, undefined, engine)).toMatchObject({
     url: 'https://media.example.org/watch/2', format: 'mp4', headers: { referer: 'https://player.example.org/' },
   })
+})
+
+for (const sync of [false, true]) test(`the 懂片帝 example signs requests with HMAC-SHA256 and resolves official lines only (${sync ? 'TV' : 'desktop/mobile'})`, async () => {
+  const sample = readFileSync(new URL('../resources/drpy/dongpiandi.js', import.meta.url), 'utf8')
+  const host = 'https://dongpian9.com'
+  const signKey = '8b9a908a05eac640e1ee06f52acaa741bfe4ba9e004eeffdbeb635e532e06666'
+  const verifySignature = (url: URL, method: string, headers: Record<string, string>) => {
+    expect(headers['x-ai-movie-site-host']).toBe('dongpian9.com')
+    const ts = headers['x-ai-movie-timestamp']
+    const nonce = headers['x-ai-movie-nonce']
+    const sig = headers['x-ai-movie-signature']
+    expect(ts).toMatch(/^\d+$/)
+    expect(nonce).toMatch(/^[0-9a-f]{32}$/)
+    const expected = createHmac('sha256', signKey)
+      .update(`${method}\n${url.pathname}${url.search}\n${ts}\n${nonce}`)
+      .digest('hex')
+    expect(sig).toBe(expected)
+  }
+  let onlyCollected = false
+  let anonymousCalls = 0
+  const readSync: SyncRouteRead = (url, options) => {
+    const method = (options?.method ?? 'GET').toUpperCase()
+    const headers = Object.fromEntries(Object.entries(options?.headers ?? {}).map(([key, value]) => [key.toLowerCase(), value]))
+    expect(url.origin).toBe(host)
+    verifySignature(url, method, headers)
+    let payload: unknown, status = 200, responseHeaders: Record<string, string> = {}
+    if (url.pathname === '/v1/browse/catalog') {
+      expect(url.searchParams.get('q')).toBe('无人知晓')
+      payload = {
+        cards: [{ id: 'av_work_1', title: '无人知晓', year: 2024, content_kind: 'series', poster_url: 'https://img.example.org/p.jpg', remarks: '16集全' }],
+        pagination: { total: 1, limit: 24, has_more: false },
+      }
+    } else if (url.pathname === '/v1/catalog/av_work_1/detail') {
+      payload = {
+        id: 'av_work_1', title: '无人知晓', year: 2024, area: '中国大陆', content_kind: 'series',
+        actors: ['张三'], directors: ['李四'], description: '简介', remarks: '16集全',
+      }
+    } else if (url.pathname === '/v1/catalog/av_work_1/episodes') {
+      const offset = Number(url.searchParams.get('offset') || 0)
+      payload = offset === 0
+        ? { episodes: [{ title: '第1集', token: 'tok_ep_1' }], episode_pagination: { has_more: true, next_offset: 1 } }
+        : { episodes: [{ title: '第2集', token: 'tok_ep_2' }], episode_pagination: { has_more: false } }
+    } else if (url.pathname === '/v1/playback/resolve/tok_ep_1') {
+      expect(url.searchParams.get('view')).toBe('compact')
+      payload = {
+        line_options: [
+          ...(onlyCollected ? [] : [{
+            id: 'playback:yj:official', provider_id: 'dong', play_from: 'Dong', label: '1080P-官方D',
+            url: 'resolve://ticket_123', url_kind: 'resolve_ticket', resolved: false, resolve_mode: 'parse',
+            resolve_required: true, default_priority: true, preference_weight: 999, selected: true,
+          }]),
+          {
+            id: 'playback:yj:third', provider_id: 'zuida', play_from: 'zuidam3u8', label: '最大资源',
+            url: 'https://collected.example.org/ep1.m3u8', url_kind: 'm3u8', resolved: true, resolve_mode: 'direct',
+            resolve_required: false, default_priority: false, preference_weight: 765, selected: false,
+          },
+        ],
+      }
+    } else if (url.pathname === '/v1/playback/resolve-line') {
+      expect(method).toBe('POST')
+      expect(url.searchParams.get('view')).toBe('compact')
+      expect(JSON.parse(options?.body ?? '{}')).toEqual({ ticket: 'ticket_123' })
+      if (headers.cookie !== 'ai_movie_session=anon-token-1') {
+        status = 401
+        payload = { statusCode: 401, code: 'playback_user_session_required' }
+      } else {
+        payload = {
+          line: {
+            url: 'https://cdn.example.org/stream/ep1?X-Amz-Signature=ok',
+            url_kind: 'mp4',
+            resolved: true,
+            label: '1080P-官方D',
+          },
+        }
+      }
+    } else if (url.pathname === '/v1/users/anonymous') {
+      expect(method).toBe('POST')
+      anonymousCalls += 1
+      status = 201
+      responseHeaders = {
+        'Set-Cookie': 'ai_movie_session=; Path=/v1; Max-Age=0, ai_movie_session=anon-token-1; Path=/; HttpOnly',
+      }
+      payload = { object: 'user.session' }
+    } else throw Error('Unexpected DongPianDi request ' + url.pathname)
+    return { url, text: JSON.stringify(payload), status, headers: responseHeaders }
+  }
+  const read: RouteRead = async (url, options) => readSync(url, options)
+  const engine = await engineFor(readSync, sync)
+  const routes = new DrpyRoutes({ read: () => null, write: () => {} }, read)
+  await routes.upload('', sample)
+  const source = (await routes.pool()).sources.find(site => site.name === '懂片帝')!
+  const { list } = await readCustomCatalogue(source, read, { wd: '无人知晓', pg: '1' }, undefined, engine)
+  expect(list).toMatchObject([{ vod_id: 'av_work_1', vod_name: '无人知晓', vod_year: '2024', type_name: '电视剧' }])
+  const detail = await readCustomDetail(source, read, list[0]!, undefined, engine)
+  expect(detail).toMatchObject({ vod_name: '无人知晓', vod_year: '2024', vod_area: '中国大陆' })
+  const lines = customLines(source, detail!)
+  expect(lines.map(line => line.name)).toEqual(['懂片帝官方'])
+  expect(lines[0]!.episodes).toHaveLength(2)
+  expect(await resolveCustomEpisode(source, lines[0]!.episodes[0]!, read, undefined, engine)).toMatchObject({
+    url: 'https://cdn.example.org/stream/ep1?X-Amz-Signature=ok',
+    format: 'mp4',
+  })
+  expect(anonymousCalls).toBe(1)
+
+  onlyCollected = true
+  await expect(resolveCustomEpisode(source, lines[0]!.episodes[0]!, read, undefined, engine)).rejects.toThrow('官方线路')
 })
 
 test('Ikan begins loading episodes before the title page returns in the async engine', async () => {

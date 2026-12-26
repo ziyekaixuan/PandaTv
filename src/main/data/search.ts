@@ -1,27 +1,29 @@
 import type { MediaItem } from '../../contract/types'
 import { t } from '../../contract/copy'
 import { extra } from '../../copy.extra'
-import type { SearchResults } from '../../shared/api'
+import type { PersonInfo, SearchResults } from '../../shared/api'
 import { DataError } from './errors'
 import { normalize, positive, requiredArray, type Normalized, type Row } from './normalize'
 
-export type SearchRows = { values: Normalized[]; warning?: unknown }
+// Keep the original billing only for this query. The card's short cast is not a full detail cast.
+export type SearchRows = { values: Normalized[]; cards?: unknown[]; warning?: unknown; people?: PersonInfo[] }
 
 /** Only the primary page can trigger a fallback. Keep usable pages in relevance order. */
-export async function searchPages(first: Row, count: number, readMore?: (start: number) => Promise<Row>): Promise<SearchRows> {
+export async function searchPages(first: Row, count: number, readMore?: (start: number) => Promise<Row>, maxPages = 4): Promise<SearchRows> {
   const pages = [first]
   const total = positive(first.total) ?? 0
   let warning: unknown
   if (readMore && total > count) {
-    const offsets = [count, count * 2, count * 3].filter(start => start < total)
+    const offsets = Array.from({ length: Math.max(0, maxPages - 1) }, (_, index) => (index + 1) * count)
+      .filter(start => start < total)
     const replies = await Promise.allSettled(offsets.map(start => readMore(start)))
     for (const reply of replies) {
       if (reply.status === 'fulfilled') pages.push(reply.value)
       else warning ??= reply.reason
     }
   }
-  const values = pages.flatMap(page => requiredArray(page, 'items')).flatMap(value => normalize(value) ?? [])
-  return { values, warning }
+  const cards = pages.flatMap(page => requiredArray(page, 'items'))
+  return { values: cards.flatMap(value => normalize(value) ?? []), cards, warning }
 }
 
 export function uniqueTitles(values: Normalized[]): Normalized[] {

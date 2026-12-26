@@ -1,11 +1,13 @@
 package app.panda.tv.playback
 
 import app.panda.tv.model.Copy
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,6 +16,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.net.URI
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 
 class RemoteSourceRulesTest {
@@ -52,6 +55,24 @@ class RemoteSourceRulesTest {
         val malformed = RemoteSourceRules(scope, cache, fetch = { manifest.replace("catalog.example.org", "127.0.0.1") })
         assertEquals(expected, malformed.load())
         assertEquals(manifest, cache.readText())
+    }
+
+    @Test
+    fun `suggestions use local sources during the first refresh and pick up new rules`() = runBlocking {
+        val cache = File(temp.root, "default-sources-v1.json")
+        val release = CountDownLatch(1)
+        val refreshed = CompletableDeferred<Unit>()
+        val rules = RemoteSourceRules(scope, cache, bundled = { manifest }, fetch = {
+            release.await()
+            manifest.replace("\"version\":1", "\"version\":2")
+        }, updated = { refreshed.complete(Unit) })
+        try {
+            assertEquals(1, withTimeout(2000L) { rules.loadForSuggestions() }.version)
+        } finally {
+            release.countDown()
+        }
+        withTimeout(2000L) { refreshed.await() }
+        assertEquals(2, rules.loadForSuggestions().version)
     }
 
     @Test

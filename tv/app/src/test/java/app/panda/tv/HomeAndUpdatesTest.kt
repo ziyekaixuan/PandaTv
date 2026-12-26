@@ -271,7 +271,7 @@ class HomeAndUpdatesTest {
         val calls = mutableListOf<String>()
         val apk = TvUpdates.download(TvUpdateAsset(name, origin, 3, digest), directory) { url ->
             calls.add(url)
-            if (url.startsWith("https://gh-proxy.com/")) throw IOException("unavailable")
+            if (url != origin) throw IOException("unavailable")
             val body = if (url == origin) "abc" else "bad"
             val connection = object : HttpURLConnection(URI(url).toURL()) {
                 override fun disconnect() = Unit
@@ -280,7 +280,7 @@ class HomeAndUpdatesTest {
             }
             PublicResponse(200, url, "application/octet-stream", 3, null, null, body.byteInputStream(), connection)
         }
-        assertEquals(listOf("https://gh-proxy.com/$origin", origin), calls)
+        assertEquals(TvUpdates.downloadPrefixes.map { it + origin }, calls)
         assertEquals(listOf(name), directory.list()?.toList())
         assertEquals("abc", apk.readText())
 

@@ -9,7 +9,7 @@ import { isMp4Head } from './media-head'
 import { filterPlaylist } from './filter'
 import { hlsDuration, mp4Duration } from './duration'
 import {
-  classifySourceType, hasEpisodeNumber, matchedLines, matchRecord, parseLines, runOf, titleKey, workTerms,
+  catalogueCredits, classifySourceType, hasEpisodeNumber, matchedLines, matchRecord, parseLines, runOf, titleKey, workTerms,
   type Episode, type Line, type PlaySource, type RawVod, type SourceRules, type WorkHints,
 } from '../../shared/playback-rules'
 import { EMPTY_SOURCE_RULES } from '../../shared/source-rules'
@@ -107,6 +107,7 @@ interface ServiceOptions {
   proxy: MediaProxy
   rules?: SourceRules
   loadDefaultRules?: () => Promise<SourceRules>
+  loadSuggestionRules?: () => Promise<SourceRules>
   requeryDelayMs?: number
   searchGraceMs?: number
   searchTimeoutMs?: number
@@ -270,6 +271,17 @@ export class PlaybackService {
     return enabledSources((await this.loadDefaultRules()).sources).map(source => source.name)
   }
 
+  async findCredits(query: string, signal: AbortSignal) {
+    const pool = await this.updateSourcePool()
+    if (pool?.builtInEnabled === false) return []
+    const rules = await (this.options.loadSuggestionRules?.() ?? this.loadDefaultRules())
+    signal.throwIfAborted()
+    if (pool) checkRoutePool(pool)
+    const credits = await catalogueCredits(rules.sources, query, async url => (await getText(url, { signal })).text)
+    if (pool) checkRoutePool(pool)
+    return credits
+  }
+
   private async updateSourcePool() {
     if (!this.options.routes) return undefined
     const pool = await this.options.routes.pool()
@@ -328,8 +340,14 @@ export class PlaybackService {
     for (const key of this.selectedLines.keys()) if (key.startsWith(work + ':')) this.selectedLines.delete(key)
   }
 
-  async availability(item: MediaItem, hints: WorkHints = {}, preferredEpisode?: number, episodeKey?: string): Promise<Availability> {
+  private retryCatalogue(key: string) {
+    const cached = this.cache.get(key)?.value
+    if (cached && !cached.complete && (!cached.items.length || cached.catalogueError)) this.cache.delete(key)
+  }
+
+  async availability(item: MediaItem, hints: WorkHints = {}, preferredEpisode?: number, episodeKey?: string, userRetry = false): Promise<Availability> {
     const pool = await this.updateSourcePool()
+    if (userRetry) this.retryCatalogue(this.workKey(item, hints))
     const single = hints.single ?? item.type === 'movie'
     const catalogue = await this.candidates(item, hints, pool)
     checkRoutePool(pool)
@@ -375,8 +393,8 @@ export class PlaybackService {
     if (intent !== undefined) this.manualIntents.set(item.id, intent)
     const work = this.workKey(item, hints)
     const single = hints.single ?? item.type === 'movie'
+    if (options.userRetry) this.retryCatalogue(work)
     const catalogue = this.cache.get(work)
-    if (options.userRetry && catalogue?.value.catalogueError && !catalogue.value.items.length) this.cache.delete(work)
     const fresh = catalogue && catalogue.expires > Date.now()
     const identity = options.episodeKey ?? episode
     const cacheIdentity = options.episodeKey ?? (fresh ? this.keyAt(catalogue.value.items, episode, single) : undefined) ?? episode

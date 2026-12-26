@@ -183,7 +183,15 @@ class MainActivity : Activity(), Navigator {
                 i == 0 -> return false
                 key == "detail" -> pushScreen(DetailScreen(this, this, route.getString("id") ?: break, route))
                 key == "person" -> openPerson(route.getString("id") ?: break, route.getString("name"), route.getString("photo"))
-                key == "search" -> pushScreen(SearchScreen(this, this, route))
+                key == "search" -> {
+                    val query = route.getString("query").orEmpty()
+                    pushScreen(SearchScreen(this, this, query))
+                    // Older saved routes combined the editor and the results page.
+                    if (route.getBoolean("results") && query.isNotBlank()) {
+                        pushScreen(SearchResultsScreen(this, this, query, route))
+                    }
+                }
+                key == "searchResults" -> pushScreen(SearchResultsScreen(this, this, route.getString("query") ?: break, route))
                 key == "settings" -> openSettings()
                 key == "about" -> openAboutDocument(AboutDocument.entries.firstOrNull { it.name == route.getString("document") } ?: break)
                 key == "tvbox" -> openTvBoxConfig()
@@ -529,7 +537,13 @@ class MainActivity : Activity(), Navigator {
     override fun openSearch(initialQuery: String?) {
         if (app.userStore.recovery().needed) { openRecovery(); return }
         if (initialQuery.isNullOrBlank() && stack.lastOrNull() is SearchScreen) return
-        pushScreen(SearchScreen(this, this, initialQuery = initialQuery))
+        val query = initialQuery.orEmpty().trim().take(100)
+        pushScreen(SearchScreen(this, this, query))
+        if (query.isNotEmpty()) openSearchResults(query)
+    }
+
+    override fun openSearchResults(query: String) {
+        pushScreen(SearchResultsScreen(this, this, query))
     }
 
     override fun openSettings() {

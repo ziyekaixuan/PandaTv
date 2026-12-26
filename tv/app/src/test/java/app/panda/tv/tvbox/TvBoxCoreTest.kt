@@ -958,4 +958,43 @@ class TvBoxCoreTest {
         assertFalse(site(3, "https://rules.example.org/api").isJavaScript())
         assertFalse(site(3, "https://rules.example.org/api").isUnsupportedScriptSite())
     }
+
+    @Test
+    fun `sniffer recognizes 4k cloud container formats and spider prioritizes original quality`() {
+        assertEquals("mp4", TvBoxSniffer.mediaFormat("https://dl.example.org/movie.mkv"))
+        assertEquals("mp4", TvBoxSniffer.mediaFormat("https://dl.example.org/stream", "video/x-matroska"))
+        assertEquals("mp4", TvBoxSniffer.mediaFormat("https://dl.example.org/clip.ts"))
+        assertEquals("hls", TvBoxSniffer.mediaFormat("https://dl.example.org/index.m3u8"))
+
+        val paired = listOf(
+            "普画", "https://cdn.example.org/sd.mp4",
+            "超清", "https://cdn.example.org/hd.mp4",
+            "原画", "https://cdn.example.org/4k.mkv",
+        )
+        assertEquals("https://cdn.example.org/4k.mkv", TvBoxSpiderRuntime.selectPlayUrl(paired))
+
+        val proxyPaired = listOf(
+            "流畅", "proxy://do=quark&quality=sd",
+            "4K", "proxy://do=quark&quality=4k",
+        )
+        val selected = TvBoxSpiderRuntime.selectPlayUrl(proxyPaired) { raw ->
+            if (raw.startsWith("proxy://")) "http://127.0.0.1:9978/proxy?${raw.removePrefix("proxy://")}" else raw
+        }
+        assertEquals("http://127.0.0.1:9978/proxy?do=quark&quality=4k", selected)
+    }
+
+    @Test
+    fun `tv drpy parser imports bundled dongpiandi js and json samples`() {
+        val drpyDir = listOf(File("../../resources/drpy"), File("../resources/drpy"), File("resources/drpy")).first { it.isDirectory }
+        val scriptDoc = TvBoxConfigParser.parseDrpyScript(File(drpyDir, "dongpiandi.js").readText(), "fallback")
+        assertEquals(1, scriptDoc.config.sites.size)
+        assertEquals("懂片帝", scriptDoc.config.sites.single().name)
+        assertEquals("assets://panda/drpy.js", scriptDoc.config.sites.single().api)
+
+        val jsonDoc = TvBoxConfigParser.parseDrpyDocument(File(drpyDir, "dongpiandi.json").readText())
+        assertEquals(1, jsonDoc.config.sites.size)
+        assertEquals("dongpiandi", jsonDoc.config.sites.single().key)
+        assertEquals("懂片帝", jsonDoc.config.sites.single().name)
+        assertEquals("assets://panda/drpy.js", jsonDoc.config.sites.single().api)
+    }
 }

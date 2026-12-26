@@ -46,6 +46,7 @@ def parse_nodes(xml_text: str) -> list[dict]:
         bounds = parse_bounds(node.attrib.get("bounds") or "")
         nodes.append({
             "text": (node.attrib.get("text") or "").strip(),
+            "hint": (node.attrib.get("hint") or "").strip(),
             "description": (node.attrib.get("content-desc") or "").strip(),
             "class": node.attrib.get("class") or "",
             "focused": node.attrib.get("focused") == "true",
@@ -67,7 +68,21 @@ def texts(nodes: list[dict]) -> list[str]:
 
 def has_keypad(nodes: list[dict]) -> bool:
     keys = {node["text"] for node in nodes if node["focusable"]}
-    return {"A", "M", "N", "Z", "0", "9", "⌫"} <= keys
+    return {"A", "M", "N", "Z", "0", "9"} <= keys and bool({"⌫", "退格"} & keys)
+
+
+def search_input(nodes: list[dict]) -> str | None:
+    field = next((node for node in nodes if node["class"] == "android.widget.EditText"), None)
+    if field is None:
+        return None
+    return "" if field["text"] == field["hint"] else field["text"]
+
+
+def search_cards(nodes: list[dict]) -> list[dict]:
+    if "修改搜索" not in texts(nodes) or has_keypad(nodes):
+        return []
+    # Both the featured title and grid cards nest the title and metadata inside the focus target.
+    return [node for node in nodes if node["focusable"] and node["clickable"] and len(node["childTexts"]) >= 2]
 
 
 def wait_for(device, predicate, timeout: float = 22.0, interval: float = 0.45):
@@ -162,43 +177,49 @@ def focus_search_submit(device) -> None:
         nodes = dump_nodes(device)
         focused = find_focused(nodes)
         if focused and focused["class"] == "android.widget.EditText":
-            assert has_keypad(nodes) and focused["text"].strip(), "Search field is not ready to submit"
+            assert has_keypad(nodes) and search_input(nodes), "Search field is not ready to submit"
             return
         key("dpad_up", wait=.1)
     raise AssertionError("The real search input was not reachable before submission")
 
 
-def open_santi_series(device) -> dict:
-    """Open the 2023 TV series from the live results, independent of its current score."""
-    def series_card(nodes):
-        if has_keypad(nodes):
-            return None
-        return next((node for node in nodes if node["focusable"] and node["clickable"]
-                     and node["directTexts"][:1] == ["三体"]), None)
+def edit_search(device) -> None:
+    move_focus_to_text(device, "修改搜索", direction="dpad_up", max_steps=24)
+    key("enter", wait=.2)
+    wait_for(device, lambda ns: has_keypad(ns) and search_input(ns) is not None, timeout=15)
 
-    card, nodes = wait_for(device, series_card, timeout=35)
-    for _ in range(12):
-        focus = find_focused(nodes)
-        if card["focused"]:
-            break
-        if not focus or focus["cy"] < card["bounds"][1]:
+
+def focus_search_result(device, title: str, metadata: str | None = None) -> dict:
+    _, nodes = wait_for(device, lambda ns: find_focused(search_cards(ns)), timeout=35)
+    for _ in range(36):
+        cards = search_cards(nodes)
+        focus = find_focused(cards)
+        card = next((item for item in cards if item["childTexts"][0] == title
+                     and (metadata is None or metadata in item["childTexts"])), None)
+        if card and card["focused"]:
+            return card
+        # The featured poster sits to the left of the entire grid, spanning several rows.
+        if focus and focus["class"] == "android.widget.FrameLayout":
+            direction = "dpad_right"
+        elif not card or not focus or focus["cy"] < card["bounds"][1]:
             direction = "dpad_down"
         elif focus["cy"] > card["bounds"][3]:
             direction = "dpad_up"
         else:
             direction = "dpad_left" if focus["cx"] > card["cx"] else "dpad_right"
         key(direction, wait=.2)
-        card, nodes = wait_for(device, series_card, timeout=3)
-    else:
-        raise AssertionError("The remote could not focus the 三体 poster")
+        nodes = dump_nodes(device)
+    raise AssertionError(f"The remote could not focus {title} ({metadata})")
 
+
+def open_santi_series(device) -> dict:
+    """Open the 2023 TV series from the live results, independent of its current score."""
+    card = focus_search_result(device, "三体", "2023 · 剧集")
     key("enter", wait=.3)
     _, detail = wait_for(device, lambda ns: "演职员" in texts(ns) and any(
         t == "播放" or t.startswith("继续播放") for t in texts(ns)
     ), timeout=35)
-    labels = texts(detail)
-    assert any(t.split(" · ")[0] == "2023" for t in labels) and any("于和伟" in t for t in labels), \
-        f"The selected 三体 result did not identify the 2023 series: {labels[:22]}"
+    assert_series_detail(detail)
     return card
 
 

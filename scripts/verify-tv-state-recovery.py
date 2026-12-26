@@ -180,19 +180,8 @@ def main() -> None:
         h.wait_for(device, lambda nodes: any(node["class"] == "android.widget.EditText" for node in nodes))
         device(className="android.widget.EditText").set_text("三体")
         h.focus_search_submit(device)
-        h.key("dpad_center", wait=.2)
-        h.wait_for(device, lambda nodes: not h.has_keypad(nodes) and any(node["focused"] and node["cy"] > 250 for node in nodes), timeout=35)
-        for step in range(36):
-            focused = h.find_focused(h.dump_nodes(device))
-            if focused and focused["directTexts"][:1] == ["三体"]:
-                break
-            h.key("dpad_right" if step % 6 < 5 else "dpad_down", wait=.15)
-        else:
-            raise TimeoutError("The real 三体 subject was not available in search")
-        result_focus = focused["childTexts"]
-        h.key("dpad_center", wait=.15)
-        _, detail = h.wait_for(device, lambda nodes: "播放" in h.texts(nodes) and "演职员" in h.texts(nodes), timeout=35)
-        h.assert_series_detail(detail)
+        h.key("enter", wait=.2)
+        result_focus = h.open_santi_series(device)["childTexts"]
         activate("播放")
         playing()
         pid = shell("pidof", PACKAGE).strip()

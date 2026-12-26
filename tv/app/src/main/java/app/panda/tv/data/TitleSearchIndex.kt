@@ -6,7 +6,7 @@ import java.util.Locale
 
 /** The same vocabulary and per-syllable matching rules as src/shared/title-search.ts. */
 class TitleSearchIndex(dictionaryJson: String, titles: String) {
-    private data class Entry(val title: String, val key: String, val variants: String)
+    private data class Entry(val title: String, val key: String, val variants: String, val displayTitle: String = title, val topic: Boolean = false)
     private data class Match(val score: Double, val offset: Int, val length: Int)
     private val ranges: List<Pair<Int, String>>
     private val variants: Map<String, String>
@@ -30,6 +30,10 @@ class TitleSearchIndex(dictionaryJson: String, titles: String) {
         val lines = titles.lineSequence().iterator()
         require(lines.hasNext() && lines.next() == "# Panda title index v1") { "Invalid title vocabulary" }
         generatedAt = if (lines.hasNext()) lines.next().removePrefix("# ") else ""
+        for (topic in searchTopics) {
+            val letters = titleCharacters(topic).map(::characterLetters)
+            index(Entry(topic, letters.joinToString("") { it.take(1) }, letters.joinToString("|"), displayTitle = topic, topic = true))
+        }
         var count = 0
         for (line in lines) {
             val parts = line.split('\t', limit = 3)
@@ -37,7 +41,7 @@ class TitleSearchIndex(dictionaryJson: String, titles: String) {
             // The generator stores NFKC titles. The index counts letters and digits only.
             val title = parts[2].filter { isTitleCharacter(it.code) }
             if (title.length != parts[0].length) continue
-            index(Entry(title, parts[0], parts[1]))
+            index(Entry(title, parts[0], parts[1], displayTitle = parts[2]))
             count++
         }
         size = count
@@ -59,9 +63,7 @@ class TitleSearchIndex(dictionaryJson: String, titles: String) {
         }
     }
 
-    fun hints(input: String, limit: Int = 8): List<String> {
-        return terms(input, limit)
-    }
+    fun hints(input: String, limit: Int = 8): List<String> = terms(input, limit)
 
     private fun characterLetters(character: String): String {
         if (ASCII.matches(character)) return character.lowercase(Locale.ROOT)
@@ -139,15 +141,20 @@ class TitleSearchIndex(dictionaryJson: String, titles: String) {
         return match(Entry(plain, key, letters.joinToString("|")), initials, variantExpression(initials))?.score ?: Double.POSITIVE_INFINITY
     }
 
-    fun terms(input: String, limit: Int = 6): List<String> {
+    fun terms(input: String, limit: Int = 6): List<String> = findTerms(input, limit, complete = false)
+
+    fun completeTerms(input: String, limit: Int = 6): List<String> = findTerms(input, limit, complete = true)
+
+    private fun findTerms(input: String, limit: Int, complete: Boolean): List<String> {
         val query = initialQuery(input) ?: return emptyList()
         if (limit <= 0) return emptyList()
         val expression = variantExpression(query)
         val found = ArrayList<Pair<String, Double>>()
         for (entry in pairs[query.take(2)].orEmpty()) {
             val hit = match(entry, query, expression) ?: continue
+            if (entry.topic && hit.length != entry.title.length) continue
             if (found.size == limit && hit.score >= found.last().second) continue
-            val term = entry.title.substring(hit.offset, hit.offset + hit.length)
+            val term = if (complete) entry.displayTitle else entry.title.substring(hit.offset, hit.offset + hit.length)
             if (term.none { it == '〇' || it.code in 0x3400..0x9FFF || it.code in 0xF900..0xFAFF }) continue
             val previous = found.indexOfFirst { it.first == term }
             if (previous >= 0) {
@@ -162,6 +169,21 @@ class TitleSearchIndex(dictionaryJson: String, titles: String) {
     }
 
     companion object {
+        // Only studio and franchise names take precedence over equally ranked titles.
+        val searchTopics = setOf("漫威", "迪士尼", "皮克斯", "吉卜力", "梦工厂", "高达", "柯南", "哆啦A梦")
+
+        fun queryText(raw: String): String {
+            val text = raw.trim()
+            return text.removeSurrounding("《", "》").trim().ifEmpty { text }
+        }
+
+        fun titleKey(title: String): String = titleCharacters(title).joinToString("").lowercase(Locale.ROOT)
+
+        fun topicFor(query: String): String? = when (initialQuery(query)) {
+            "mw", "mv", "manwei", "marvel" -> "漫威"
+            else -> searchTopics.firstOrNull { it.equals(query, ignoreCase = true) }
+        }
+
         fun suggestedSubjectIds(value: Any?): List<String> {
             val ids = LinkedHashSet<String>()
             for (raw in Json.list(value)) {

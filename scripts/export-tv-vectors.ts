@@ -24,7 +24,7 @@ import { isMp4Head } from '../src/main/playback/media-head';
 import { adultShelf } from '../src/main/adult';
 import { loadSourceRules } from './local-source-rules';
 import { compareDelivery, compareSourceOrder, playbackMargin } from '../src/main/playback/delivery';
-import { TitleSearchIndex, initialQuery, titleSearchScore, suggestedSubjectIds, type InitialsDictionary } from '../src/shared/title-search';
+import { TitleSearchIndex, initialQuery, searchTopics, titleSearchScore, suggestedSubjectIds, type InitialsDictionary } from '../src/shared/title-search';
 import type { ResolvedAlignmentConfig, ResolvedBudgetConfig, ResolvedBufferConfig, ResolvedHealthConfig } from '../src/shared/rules/config';
 import type { BufferSample, DurationHistory, DurationInput, HealthEntry, ScoredSample, SwitchEvent } from '../src/shared/rules/types';
 import { scoreOf, verdictOf } from '../src/shared/rules/health';
@@ -343,6 +343,7 @@ const vectors = {
     '0000000166747970000000000000002069736f6d00000000', '0000000177696465ffffffffffffffff',
   ].map(hex => ({ hex, valid: isMp4Head(Buffer.from(hex, 'hex')) })),
   titleSearch: {
+    topics: [...searchTopics],
     suggestions: [
       [
         { id: '1431683', type: 'movie', url: 'https://movie.douban.com/subject/1431683/?suggest=title' },
@@ -356,7 +357,7 @@ const vectors = {
       ],
       null,
     ].map(value => ({ input: value, ids: suggestedSubjectIds(value) })),
-    queries: ['LBXX', 'lbxx', 'L B X X', 'ＣＱＳＬ', 'ZHC', 'AQZC', 'BBSMX', 'ST', 'XSKDJS', '三体', 'x',
+    queries: ['LBXX', 'lbxx', 'L B X X', 'ＣＱＳＬ', 'ZHC', 'AQZC', 'BBSMX', 'ST', 'XSKDJS', '三体', 'x', 'MW', 'man wei',
       'la bi xiao xin', 'chongqingsenlin', 'zhenhuanzhuan', "chang'andelizhi", 'nüerguo', 'huanzhugege',
       'nihaolihuanying', 'liulangdiqiu2', 'ELEWNDOL', 'erlingerwuniandeoulu', 'mingzhentankenanbaiwanmeiyuandewulengxing', 'Interstellar',
     ].map(query => ({ query, initial: initialQuery(query) ?? null, terms: titleIndex.terms(query) })),

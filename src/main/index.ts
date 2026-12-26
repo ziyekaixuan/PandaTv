@@ -219,6 +219,7 @@ async function createWindow() {
     routes: routeSettings,
     drpy,
     playback: new PlaybackService({ proxy, loadDefaultRules: () => sourceRules.load(), health, routes,
+      loadSuggestionRules: () => sourceRules.loadForSuggestions(),
       onSourceFailure: (source, reason, ms) => console.info('[source]', source, reason, ms + 'ms'),
       onCatalogueUpdate: id => mainWindow?.webContents.send('panda:catalogue', id),
     }),

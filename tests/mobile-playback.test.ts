@@ -253,7 +253,7 @@ describe('MobilePlaybackService regressions', () => {
     expect((await service.health(show.id)).globals.find(row => row.sourceKey === 'mixed')?.cooled).toBe(true)
     const mediaRequestsBeforeCooldown = mediaRequests
     await expect(service.playback(show.id, 2)).rejects.toThrow()
-    expect(firstManifestRequests).toBe(1)
+    expect(firstManifestRequests).toBe(2)
     expect(secondManifestRequests).toBe(0)
     expect(mediaRequests).toBe(mediaRequestsBeforeCooldown)
 
@@ -275,7 +275,7 @@ describe('MobilePlaybackService regressions', () => {
     let requests = 0
     stubFetch(async url => {
       if (url === './resources/play-sources.json') return new Response(rulesManifest)
-      if (++requests === 1) {
+      if (++requests <= 2) {
         await held
         return new Response(null, { status: 503 })
       }
@@ -289,8 +289,62 @@ describe('MobilePlaybackService regressions', () => {
     await prefetch
     const selected = await selection
     expect(selected.sourceKey).toBe('mixed')
-    expect(requests).toBe(2)
+    expect(requests).toBe(3)
     expect(await service.acceptSwitch(show.id, 2, selected.selectionId)).toBe(true)
+  })
+
+  it.each(['catalogue', 'manifest', 'segment', 'manual'] as const)('recovers a transient %s failure on an ordinary line without reopening', async stage => {
+    const attempts = { catalogue: 0, manifest: 0, segment: 0 }
+    mocks.proxyFetch.mockImplementation(async (url: string) => {
+      if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+      if (url.endsWith('.m3u8')) {
+        if (++attempts.manifest === 1 && (stage === 'manifest' || stage === 'manual')) throw Error('connection reset')
+        return { status: 200, url, text: '#EXTM3U\n#EXTINF:6,\nvideo.ts\n#EXT-X-ENDLIST' }
+      }
+      if (new URL(url).hostname !== 'mixed.example.org') return vodResponse(url, [])
+      if (++attempts.catalogue === 1 && stage === 'catalogue') return { status: 503, url, text: '' }
+      return vodResponse(url, ['第1集$https://media.example.org/1.m3u8'])
+    })
+    stubFetch(async url => {
+      if (url === './resources/play-sources.json') return new Response(rulesManifest)
+      if (++attempts.segment === 1 && stage === 'segment') return new Response(null, { status: 502 })
+      return new Response(new Uint8Array(188).fill(0x47))
+    })
+    const service = makeService()
+    const playback = stage === 'manual' ? service.playbackFrom(show.id, 1, 'mixed') : service.playback(show.id, 1)
+    await expect(playback).resolves.toMatchObject({ sourceKey: 'mixed', format: 'hls' })
+    expect(attempts.catalogue).toBe(stage === 'catalogue' ? 2 : 1)
+    expect(attempts.manifest).toBe(stage === 'catalogue' ? 1 : 2)
+    expect(attempts.segment).toBe(stage === 'manual' ? 0 : stage === 'segment' ? 2 : 1)
+    expect(mocks.registerPlaylist).toHaveBeenCalledTimes(1)
+    expect((await service.health(show.id)).globals.find(row => row.sourceKey === 'mixed')?.cooled).toBe(false)
+  })
+
+  it('retries a timed-out direct line after the other probe fails permanently', async () => {
+    vi.useFakeTimers()
+    try {
+      mocks.proxyFetch.mockImplementation(async (url: string) => {
+        if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+        const key = new URL(url).hostname.split('.')[0]
+        return vodResponse(url, ['第1集$https://media.example.org/' + key + '.mp4'])
+      })
+      const probes: string[] = []
+      stubFetch(async (url, options) => {
+        const path = new URL(new URL(url).searchParams.get('u')!).pathname
+        probes.push(path)
+        if (path === '/num.mp4') return new Response(null, { status: 403 })
+        if (probes.length > 2) return new Response(mp4Bytes)
+        return new Promise<Response>((_, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(Error('aborted')), { once: true })
+        })
+      })
+      const pending = makeService().playback(show.id, 1)
+      await vi.advanceTimersByTimeAsync(6_400)
+      expect([...probes].sort()).toEqual(['/mixed.mp4', '/num.mp4'])
+      await vi.advanceTimersByTimeAsync(400)
+      expect((await pending).sourceKey).toBe('mixed')
+      expect(probes.slice(2)).toEqual(['/mixed.mp4'])
+    } finally { vi.useRealTimers() }
   })
 
   it.each(['none', 'same', 'other'] as const)('chooses an exact catalogue before a nearby-year adaptation: %s', async exact => {
@@ -1417,7 +1471,7 @@ describe('MobilePlaybackService regressions', () => {
       const service = makeOfficialService([official], run)
       let settled = false
       const pending = service.playback(show.id, 1).then(playback => { settled = true; return playback })
-      await vi.advanceTimersByTimeAsync(11_800)
+      await vi.advanceTimersByTimeAsync(6_800)
       expect(settled).toBe(false)
       expect(media).toEqual([])
       await vi.advanceTimersByTimeAsync(400)
@@ -1428,7 +1482,7 @@ describe('MobilePlaybackService regressions', () => {
     } finally { vi.useRealTimers() }
   })
 
-  it('times out a hung built-in DRPY media probe and falls back to ordinary sources', async () => {
+  it('starts a direct backup while the preferred probe is still pending and cancels the loser', async () => {
     vi.useFakeTimers()
     try {
       const official = officialDrpySource('ikanpp-official', 512)
@@ -1441,24 +1495,86 @@ describe('MobilePlaybackService regressions', () => {
         return vodResponse(url, [])
       })
       const media: string[] = []
+      let cancelled = false
       stubFetch(async (url, options) => {
         const target = new URL(url).searchParams.get('u')!
         media.push(target)
         if (!target.includes('official-hang')) return new Response(mp4Bytes)
         return await new Promise<Response>((_resolve, reject) => {
-          options?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          options?.signal?.addEventListener('abort', () => { cancelled = true; reject(new Error('aborted')) }, { once: true })
         })
       })
       const service = makeOfficialService([official], run)
       let settled = false
       const pending = service.playback(show.id, 1).then(playback => { settled = true; return playback })
-      await vi.advanceTimersByTimeAsync(9_800)
+      await vi.advanceTimersByTimeAsync(2_800)
       expect(settled).toBe(false)
+      expect(media).toEqual(['https://media.example.org/official-hang.mp4'])
       await vi.advanceTimersByTimeAsync(400)
       const playback = await pending
+      expect(cancelled).toBe(true)
       expect(playback.sourceKey).toBe('mixed')
       expect(decodeURIComponent(playback.url)).toContain('mixed-1.mp4')
       expect(media).toEqual(['https://media.example.org/official-hang.mp4', 'https://media.example.org/mixed-1.mp4'])
+    } finally { vi.useRealTimers() }
+  })
+
+  it.each([0, 7_000])('retries an interrupted backup after the priority window (catalogue delay %i ms)', async delay => {
+    vi.useFakeTimers()
+    try {
+      const official = officialDrpySource('preferred', 512)
+      const run = mockOfficialSources({ playerDelay: () => 4_000 })
+      mocks.proxyFetch.mockImplementation(async (url: string) => {
+        if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+        if (!url.includes('mixed.example')) return vodResponse(url, [])
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+        return vodResponse(url, ['第1集$https://media.example.org/backup.mp4'])
+      })
+      let preferredAttempts = 0
+      let backupAttempts = 0
+      let cancelled = false
+      stubFetch(async (url, options) => {
+        if (url === './resources/play-sources.json') return new Response(rulesManifest)
+        const backup = url.includes('backup.mp4')
+        if (backup) {
+          if (++backupAttempts === 2) return new Response(mp4Bytes)
+        } else if (++preferredAttempts === 1) return new Response(null, { status: 503 })
+        return new Promise<Response>((_, reject) => {
+          options?.signal?.addEventListener('abort', () => {
+            if (backup) cancelled = true
+            reject(Error('aborted'))
+          }, { once: true })
+        })
+      })
+      const pending = makeOfficialService([official], run).playback(show.id, 1)
+      await vi.advanceTimersByTimeAsync(11_900)
+      expect(backupAttempts).toBe(1)
+      expect(cancelled).toBe(delay === 0)
+      await vi.advanceTimersByTimeAsync(600)
+      expect(cancelled).toBe(true)
+      expect((await pending).sourceKey).toBe('mixed')
+      expect(backupAttempts).toBe(2)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('keeps a slow preferred route alive if the early backup is unusable', async () => {
+    vi.useFakeTimers()
+    try {
+      const official = officialDrpySource('slow', 512)
+      const run = mockOfficialSources({ playerDelay: () => 5_500 })
+      mocks.proxyFetch.mockImplementation(async (url: string) => {
+        if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+        return vodResponse(url, url.includes('mixed.example') ? ['第1集$https://media.example.org/bad.mp4'] : [])
+      })
+      const media: string[] = []
+      stubFetch(async url => {
+        media.push(new URL(url).searchParams.get('u')!)
+        return url.includes('bad.mp4') ? new Response(null, { status: 403 }) : new Response(mp4Bytes)
+      })
+      const pending = makeOfficialService([official], run).playback(show.id, 1)
+      await vi.advanceTimersByTimeAsync(5_800)
+      expect((await pending).sourceKey).toBe(official.key)
+      expect(media).toEqual(['https://media.example.org/bad.mp4', 'https://media.example.org/slow-ep-1.mp4'])
     } finally { vi.useRealTimers() }
   })
 

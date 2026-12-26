@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import time
-import xml.etree.ElementTree as ET
 
 import uiautomator2 as u2
 import tv_runtime_helpers as h
@@ -32,14 +31,10 @@ def main():
 
     def state(name, capture=False):
         xml = d.dump_hierarchy(compressed=False)
-        root = ET.fromstring(xml)
-        input_node = next(n for n in root.iter("node") if n.get("class") == "android.widget.EditText")
-        movie_grid = any(n.get("class", "").endswith("GridView") and h.parse_bounds(n.get("bounds"))[3] - h.parse_bounds(n.get("bounds"))[1] > 250 for n in root.iter("node"))
-        labels = [n.get("text") for n in root.iter("node") if n.get("text")]
-        input_text = input_node.get("text", "")
-        if input_text == input_node.get("hint"):
-            input_text = ""
-        result = {"input": input_text, "movieGrid": movie_grid, "discovery": h.has_keypad(h.parse_nodes(xml)), "texts": labels}
+        nodes = h.parse_nodes(xml)
+        labels = h.texts(nodes)
+        result = {"input": h.search_input(nodes), "movieGrid": bool(h.search_cards(nodes)),
+                  "discovery": h.has_keypad(nodes) and "搜索建议" not in labels, "texts": labels}
         if capture:
             (out / f"{name}.xml").write_text(xml, encoding="utf-8")
             d.screenshot(str(out / f"{name}.png"))
@@ -62,17 +57,19 @@ def main():
         for idx, query in enumerate(args.queries):
             d(className="android.widget.EditText").set_text(query)
             h.focus_search_submit(d)
-            # Confirm in the field, then move right to Clear before results arrive.
-            h.run_adb("shell", "input", "keyevent", "66", "22", "66")
+            # Leave the results page as soon as it opens, then clear the restored editor.
+            h.key("enter", wait=0)
+            h.wait_for(d, lambda ns: "修改搜索" in h.texts(ns), timeout=5, interval=.1)
+            h.key("back", wait=.1)
+            h.key("back", wait=.2)
             immediate = state(f"{idx + 1}-clear", capture=True)
-            assert not immediate["input"], f"D-pad sequence did not clear the input: {immediate}"
+            assert immediate["discovery"] and immediate["input"] == "", f"D-pad sequence did not clear the input: {immediate}"
             deadline = time.monotonic() + 12
-            last = immediate
             failed = None
             while time.monotonic() < deadline:
                 time.sleep(.6)
                 last = state("wait")
-                if last["movieGrid"] or not last["discovery"]:
+                if last["movieGrid"] or not last["discovery"] or last["input"] != "":
                     failed = last
                     break
             state(f"{idx + 1}-settled", capture=True)
@@ -93,6 +90,7 @@ def main():
         h.run_adb("shell", "rm", remote)
         report["userStateRestored"] = h.run_adb("shell", "cat", user_state) == original
         (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    assert report["userStateRestored"], "The complete pre-run user state was not restored"
     assert not report["failures"], f"{len(report['failures'])} canceled TV searches restored stale results"
 
 

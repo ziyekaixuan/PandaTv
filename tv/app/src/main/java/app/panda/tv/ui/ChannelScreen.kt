@@ -63,8 +63,11 @@ class ChannelScreen(ctx: Context, nav: Navigator, val type: MediaType, restoredP
     private fun android.os.Bundle?.savedFilters(key: String): Set<String> = this?.getStringArrayList("${key}s")?.toSet()
         ?: setOfNotNull(this?.getString(key))
 
-    private var query = restoredPage?.query ?: ChannelQuery(saved?.getString("sort") ?: "hot",
-        saved.savedFilters("genre"), saved.savedFilters("region"), saved.savedFilters("year"))
+    private var query = restoredPage?.query ?: if (saved != null) {
+        ChannelQuery(saved.getString("sort") ?: "hot", saved.savedFilters("genre"), saved.savedFilters("region"), saved.savedFilters("year"))
+    } else {
+        nav.app.channelFilters.load(type)
+    }
     private var restorePosition = saved?.getInt("position", -1) ?: -1
 
     override fun saveRoute() = super.saveRoute().apply {
@@ -277,6 +280,7 @@ class ChannelScreen(ctx: Context, nav: Navigator, val type: MediaType, restoredP
     private fun applyFilters(next: ChannelQuery) {
         if (next == query) return
         query = next
+        nav.app.channelFilters.save(type, next)
         restorePosition = -1
         refreshLabels()
         reload(changingFilters = filterPanel?.isShown == true)

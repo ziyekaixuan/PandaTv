@@ -554,7 +554,7 @@ internal class TvBoxSpiderRuntime(
     private fun completePlay(input: TvBoxPlayResult, config: TvBoxConfig): TvBoxPlayResult {
         val play = input.copy(url = TvBoxSniffer.normalize(input.url))
         TvBoxSniffer.mediaFormat(play.url)?.let { return play.copy(format = it, parse = false, jx = false) }
-        if (play.format in setOf("hls", "mp4")) return play
+        if (play.format in setOf("hls", "mp4") || (!play.parse && !play.jx)) return play
         val uri = runCatching { java.net.URI(play.url) }.getOrNull() ?: return play
         if (uri.scheme !in setOf("http", "https") || uri.host in setOf("127.0.0.1", "localhost", "::1")) return play
         val sniffer = TvBoxSniffer(appContext)
@@ -741,19 +741,8 @@ internal class TvBoxSpiderRuntime(
     ): TvBoxPlayResult {
         return try {
             val root = Json.parseObject(TvBoxConfigParser.sanitizeTvBoxJson(rawJson))
-            val rawUrl = root["url"]
-            val url = when (rawUrl) {
-                is String -> normalizePlayUrl(rawUrl, config, proxyId)
-                is List<*> -> {
-                    val normalized = rawUrl.mapNotNull { entry ->
-                        (entry as? String)?.let { normalizePlayUrl(it, config, proxyId) }?.takeIf {
-                            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
-                        }
-                    }
-                    normalized.firstOrNull().orEmpty()
-                }
-                else -> ""
-            }.ifBlank { normalizePlayUrl(fallbackUrl, config, proxyId) }
+            val url = selectPlayUrl(root["url"]) { normalizePlayUrl(it, config, proxyId) }
+                .ifBlank { normalizePlayUrl(fallbackUrl, config, proxyId) }
 
             val headers = LinkedHashMap(PublicNetwork.headersForRedirect(headerAddress, url, siteHeaders))
             val headerField = root["header"] ?: root["headers"]
@@ -851,9 +840,45 @@ internal class TvBoxSpiderRuntime(
 
         private const val TAG = "PandaTvBox"
         private const val SEARCH_PLUGIN_TIMEOUT_MS = 9_000L
-        private const val PLAY_PLUGIN_TIMEOUT_MS = 15_000L
+        private const val PLAY_PLUGIN_TIMEOUT_MS = 25_000L
         internal const val PROXY_SCOPE_PARAM = "panda_scope"
         internal const val PROXY_JAR_PARAM = "panda_jar"
+
+        internal fun selectPlayUrl(rawUrl: Any?, normalize: (String) -> String = { it.trim() }): String {
+            fun isHttpUrl(value: String): Boolean =
+                value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)
+
+            return when (rawUrl) {
+                is String -> normalize(rawUrl)
+                is List<*> -> {
+                    val candidates = ArrayList<Pair<String, String>>()
+                    var pendingLabel = ""
+                    for (entry in rawUrl) {
+                        val text = (entry as? String)?.trim().orEmpty()
+                        if (text.isEmpty()) continue
+                        val normalized = normalize(text)
+                        if (isHttpUrl(normalized)) {
+                            candidates.add(pendingLabel to normalized)
+                            pendingLabel = ""
+                        } else {
+                            pendingLabel = text
+                        }
+                    }
+                    fun qualityRank(label: String): Int {
+                        val upper = label.uppercase(Locale.US)
+                        return when {
+                            "原画" in label -> 4
+                            "4K" in upper || "2160" in upper -> 3
+                            "蓝光" in label || "1080" in upper -> 2
+                            "超清" in label -> 1
+                            else -> 0
+                        }
+                    }
+                    candidates.maxByOrNull { qualityRank(it.first) }?.second.orEmpty()
+                }
+                else -> ""
+            }
+        }
 
         internal fun localProxyQuery(url: String): String? {
             if (!Regex("^https?://(?:127\\.0\\.0\\.1|localhost|\\[::1\\])(?::(?:-1|[0-9]{1,5}))?/proxy(?:[?#]|$)",

@@ -5,7 +5,7 @@
 - `src/main/`: Electron lifecycle, data retrieval, playback, danmu, and IPC; `src/preload/`: typed bridge; `src/shared/`: shared APIs, pure playback/user-state/hash helpers; `src/renderer/`: shared React UI & responsive CSS (Desktop + Tablet + Phone).
 - `src/mobile/`: browser-clean `window.panda` runtime (`vite.mobile.config.ts` → `dist-mobile/`) reused by Android Phone/Tablet and iPhone/iPad.
 - `android/app/src/main/`: Kotlin thin WebView + loopback proxy shell for Android Phone & Tablet (API 24+); `ios/App/`: Swift thin WKWebView + `NWListener` loopback proxy shell for Universal iPhone & iPad (iOS/iPadOS 15.0+).
-- `tv/app/src/main/`: Kotlin native Android TV client (API 22+); `resources/`: manifests, search indexes, and licenses; `scripts/`: probes, checks, and release tooling; `docs/`: plans, screenshots, and reports. Use `.tmp/` for scratch output.
+- `tv/app/src/main/`: Kotlin native Android TV client (API 21+); `resources/`: manifests, search indexes, and licenses; `scripts/`: probes, checks, and release tooling; `docs/`: plans, screenshots, and reports. Use `.tmp/` for scratch output.
 
 **UI verification:** Use the actual `src/renderer/`, `dist-mobile/`, and `tv/app/` implementations and their compiled output. Test fixtures belong at network or IPC boundaries. Build new behavioral regressions against production code.
 
@@ -37,4 +37,4 @@ Follow `type(scope): summary` (e.g. `feat(mobile): unify phone and tablet client
 
 ## Architecture & Configuration
 
-Keep Electron requests, credentials, normalization, and playback resolution in `src/main/`; mobile shells keep a token-authenticated `127.0.0.1` proxy + app-private storage so `src/renderer/` always talks to `window.panda` without branching on platform internals. Keep desktop CSS untouched by scoping mobile/tablet adaptations under `.app[data-mobile]`. Preserve desktop/TV rule parity, Android API 24+ (mobile) / API 22+ (TV), and iOS/iPadOS 15.0+ compatibility. Exclude signing keys, cookies, `.env`, and machine-specific `local.properties` / `keystore.properties` from Git. Consult Context7 before using library-specific APIs.
+Keep Electron requests, credentials, normalization, and playback resolution in `src/main/`; mobile shells keep a token-authenticated `127.0.0.1` proxy + app-private storage so `src/renderer/` always talks to `window.panda` without branching on platform internals. Keep desktop CSS untouched by scoping mobile/tablet adaptations under `.app[data-mobile]`. Preserve desktop/TV rule parity, Android API 24+ (mobile) / API 21+ (TV), and iOS/iPadOS 15.0+ compatibility. Exclude signing keys, cookies, `.env`, and machine-specific `local.properties` / `keystore.properties` from Git. Consult Context7 before using library-specific APIs.

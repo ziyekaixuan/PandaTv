@@ -1,9 +1,43 @@
 import type { MediaItem, MediaType } from '../../contract/types'
-import type { LibraryPage } from '../../shared/api'
+import type { Credit, LibraryPage } from '../../shared/api'
 import { DataError, type DataErrorCode } from './errors'
-import { normalize, positive, row, subjectId, text, type Normalized } from './normalize'
+import { normalize, positive, row, subjectId, text, type DoubanKind, type Normalized } from './normalize'
 
 export interface CatalogRecord extends Normalized { updatedAt: number }
+
+type Subject = { record: Normalized; portraits?: Credit[]; fromListing?: boolean }
+// A single page may ask for the subject through detail, playback and the episode catalogue.
+// Throttle a refused lookup for this card only. Replacing or evicting the card clears it.
+const refusedUntil = new WeakMap<CatalogRecord, number>()
+
+export async function readListedSubject(known: CatalogRecord | undefined, read: (kind: DoubanKind) => Promise<Subject>, signal?: AbortSignal): Promise<Subject> {
+  const first = known?.kind ?? 'movie'
+  if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+  if (known && (refusedUntil.get(known) ?? 0) > Date.now()) return { record: known, fromListing: true }
+  try {
+    try {
+      return await read(first)
+    } catch (error) {
+      // An HTTP 404 may mean we guessed the format wrong. A rejected payload is authoritative.
+      if (!(error instanceof DataError) || error.status !== 404) throw error
+      return await read(first === 'movie' ? 'tv' : 'movie')
+    }
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    if (!known || !(error instanceof DataError)) throw error
+    const unavailable = error.status === 403 || error.status === 404 || error.code === 'NETWORK' ||
+      error.code === 'TIMEOUT' || error.code === 'RATE_LIMITED' || error.code === 'UPSTREAM' && error.retryable
+    if (!unavailable) throw error
+    if (error.status === 403) refusedUntil.set(known, Date.now() + 60_000)
+    return { record: known, fromListing: true }
+  }
+}
+
+export function optionalRecommendations(error: unknown): unknown[] {
+  if (error instanceof DataError && (error.status === 403 || error.status === 404)) return []
+  throw error
+}
+
 const types = new Set<MediaType>(['tv', 'movie', 'variety', 'anime', 'doc'])
 
 /** Reapply the network normalizer to saved cards before they reach the UI. */

@@ -44,7 +44,7 @@ export async function qualityNetwork() {
   const calls: NetworkCall[] = []
   const state = {
     metadataOffline: false, metadataDelayMs: 0, searchUnavailable: false, sources: { a: 'json', b: 'normal', c: 'normal' } as Record<Source, Behaviour>,
-    holdPlayback: false, shortPlaylist: '', segmentDelayMs: 0, extendedCatalogue: '', chapters: false,
+    holdPlayback: false, shortPlaylist: '', segmentDelayMs: 0, extendedCatalogue: '', emptyCatalogue: false, chapters: false,
     episodeNumbers: undefined as number[] | undefined, totalEpisodes: 3, undecodableSources: 0, damagedSegments: [] as string[],
     drpyHost: 'https://a.catalog.qa.example.org', failNextPlayback: false,
   }
@@ -203,6 +203,7 @@ export async function qualityNetwork() {
       }
       await catalogueGates.get(source)
       if (res.destroyed) return
+      if (state.emptyCatalogue) { json(res, { list: [] }); return }
       const title = url.searchParams.get('wd') || '回归影片'
       const tv = title.includes('剧集')
       const format = tv ? 'm3u8' : 'mp4'
@@ -217,6 +218,7 @@ export async function qualityNetwork() {
       const remake = { vod_id: 2, vod_name: title, vod_year: '2023', vod_area: '美国', type_name: '欧美剧', vod_play_from: format,
         vod_play_url: Array.from({ length: 8 }, (_, i) => `第${i + 1}集$https://${source}.media.qa.example.org/episode-9.${format}`).join('#') }
       json(res, { list: [...(tv ? [remake] : []), { vod_id: 1, vod_name: title, vod_year: '2023', vod_area: '中国大陆', type_name: tv ? '电视剧' : '电影', vod_play_from: format,
+        ...(title === '失联剧集' ? { vod_douban_id: '2991', vod_actor: '测试演员' } : {}),
         vod_play_url: episodes.join('#') }], pagecount: 1 })
       return
     }
@@ -294,12 +296,24 @@ export async function qualityNetwork() {
     if (res.destroyed) return
     if (state.metadataOffline) { record.status = 503; json(res, { error: 'Injected metadata outage' }, 503); return }
     if (host === 'movie.douban.com' && url.pathname === '/j/subject_suggest') {
+      if (url.searchParams.get('q') === '测试演员') {
+        json(res, [{ id: '991', type: 'celebrity', title: '测试演员', url: 'https://movie.douban.com/celebrity/991/' }]); return
+      }
       json(res, [2001, 1001].map(id => ({ id: String(id), title: card(id, id === 2001 ? 'tv' : 'movie').title, type: 'movie', url: `https://movie.douban.com/subject/${id}/` }))); return
     }
     if (host === 'www.douban.com' && url.pathname === '/j/search_suggest') {
       json(res, { cards: [2001, 1001].map(id => ({ id: String(id), type: 'movie', url: `https://movie.douban.com/subject/${id}/` })) }); return
     }
     const path = url.pathname.replace(/^\/(?:rexxar\/)?api\/v2\//, '')
+    if (path === 'search/movie' && ['失联剧集', '测试演员'].includes(url.searchParams.get('q') ?? '')) {
+      json(res, { items: [], total: 0 }); return
+    }
+    if (path === 'celebrity/991/works') {
+      json(res, { total: 1, works: [{ roles: ['演员'], work: { ...card(2991, 'tv'), title: '失联剧集' } }] }); return
+    }
+    if (path === 'tv/2991' || path === 'tv/2991/recommendations' || path === 'celebrity/991') {
+      record.status = 403; json(res, { code: 1000, msg: 'need_permission' }, 403); return
+    }
     const type = /(?:^|[_/])tv|animation|variety|documentary/.test(path) ? 'tv' : 'movie'
     // The production channel loader filters by each record's own genre. Give
     // thematic shelves distinct IDs so they cannot reclassify the main titles.

@@ -338,7 +338,7 @@ internal class DanmuView(
         if ((controlsVisible && alpha <= 0.01f) || width == 0) return
         val video = player() ?: return
         val currentRenderer = renderer ?: return
-        currentRenderer.draw(canvas, frameNowMs.roundToLong(), noticeBand())
+        currentRenderer.draw(canvas, frameNowMs, noticeBand())
         if (video.isPlaying && !controlsVisible) postFrame()
     }
 

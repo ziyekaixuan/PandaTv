@@ -61,6 +61,7 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
 
     private lateinit var autoNextSwitch: SwitchView
     private lateinit var skipIntroSwitch: SwitchView
+    private lateinit var homeDomesticSwitch: SwitchView
     private lateinit var qualityValueTv: TextView
     private lateinit var speedValueTv: TextView
     private lateinit var liveRenderModeValueTv: TextView
@@ -129,6 +130,10 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
         }
         col.addView(liveRenderModeRow)
         col.addView(fontSizeRow(s.fontSize))
+        homeDomesticSwitch = SwitchView(ctx, s.homeDomestic)
+        col.addView(rowShell("首页仅推荐国产剧集与电影", trailing = homeDomesticSwitch) {
+            nav.saveUser({ StateAction.UpdateSettings(homeDomestic = !it.settings.homeDomestic) }) { syncValues() }
+        })
         val launchSound = SwitchView(ctx, LaunchIntro.soundEnabled(ctx))
         col.addView(rowShell("启动音效", trailing = launchSound) {
             val enabled = !LaunchIntro.soundEnabled(ctx)
@@ -263,6 +268,7 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
         val s = nav.app.userStore.get().settings
         autoNextSwitch.setChecked(s.autoNext)
         skipIntroSwitch.setChecked(s.skipIntro)
+        homeDomesticSwitch.setChecked(s.homeDomestic)
         qualityValueTv.text = s.quality.label
         speedValueTv.text = Rules.speedLabel(s.speed)
         liveRenderModeValueTv.text = s.liveRenderMode.label

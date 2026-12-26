@@ -83,6 +83,23 @@ final class PandaShellTests: XCTestCase {
     XCTAssertThrowsError(try PublicRouteProxy.validatedAddresses([nat64Private], allowFakeIp: true))
   }
 
+  func testTranslatedFakeIPRoutesRequireHostnameResolutionAndValidateEveryAddress() throws {
+    let fake = NWEndpoint.Host.ipv4(try XCTUnwrap(IPv4Address("198.18.0.12")))
+    let translated = NWEndpoint.Host.ipv6(try XCTUnwrap(IPv6Address("::ffff:0:c612:c")))
+    XCTAssertEqual(try PublicRouteProxy.validatedAddresses([translated, fake, translated], allowFakeIp: true), [fake, translated])
+    XCTAssertEqual(try PublicRouteProxy.validatedAddresses([translated], allowFakeIp: true), [translated])
+    XCTAssertThrowsError(try PublicRouteProxy.validatedAddresses([translated]))
+    XCTAssertFalse(PublicRouteProxy.isAllowedURL(try XCTUnwrap(URL(string: "https://[::ffff:0:c612:c]/"))))
+
+    let translatedPublic = NWEndpoint.Host.ipv6(try XCTUnwrap(IPv6Address("::ffff:0:808:808")))
+    let publicIPv4 = NWEndpoint.Host.ipv4(try XCTUnwrap(IPv4Address("8.8.8.8")))
+    XCTAssertEqual(try PublicRouteProxy.validatedAddresses([translatedPublic, publicIPv4], allowFakeIp: true), [translatedPublic, publicIPv4])
+    for raw in ["::ffff:0:7f00:1", "::ffff:0:c0a8:101", "::ffff:0:a9fe:1", "::ffff:1:c612:c"] {
+      let denied = NWEndpoint.Host.ipv6(try XCTUnwrap(IPv6Address(raw)))
+      XCTAssertThrowsError(try PublicRouteProxy.validatedAddresses([fake, denied], allowFakeIp: true), raw)
+    }
+  }
+
   func testUpstreamHeaderMetadataIncludesMediaAndSessionHeaders() throws {
     let url = try XCTUnwrap(URL(string: "https://media.example.org/asset"))
     let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 206, httpVersion: "HTTP/1.1", headerFields: [

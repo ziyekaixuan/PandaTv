@@ -174,7 +174,7 @@ export class DoubanHttp {
           const after = Number(response.headers.get('retry-after'));
           if (Number.isFinite(after) && after > 0) retryDelay = Math.min(2000, after * 1000);
           await response.body?.cancel();
-          throw new DataError(status === 429 ? 'RATE_LIMITED' : status === 404 ? 'NOT_FOUND' : 'UPSTREAM', `Metadata HTTP ${status}`, status === 429 || status >= 500);
+          throw new DataError(status === 429 ? 'RATE_LIMITED' : status === 404 ? 'NOT_FOUND' : 'UPSTREAM', `Metadata HTTP ${status}`, status === 429 || status >= 500, status);
         }
         const declared = Number(response.headers.get('content-length'));
         if (declared > MAX_BODY) { await response.body?.cancel(); throw new DataError('INVALID_RESPONSE', 'Metadata body too large'); }

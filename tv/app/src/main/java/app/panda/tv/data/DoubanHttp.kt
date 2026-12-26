@@ -35,6 +35,7 @@ class DataError(
     val code: DataErrorCode,
     message: String,
     val retryable: Boolean = false,
+    val status: Int? = null,
 ) : RuntimeException(message)
 
 data class DataWarning(
@@ -194,7 +195,7 @@ class DoubanHttp(
                         404 -> DataErrorCode.NOT_FOUND
                         else -> DataErrorCode.UPSTREAM
                     }
-                    throw DataError(code, "Metadata HTTP ${reply.status}", reply.status == 429 || reply.status >= 500)
+                    throw DataError(code, "Metadata HTTP ${reply.status}", reply.status == 429 || reply.status >= 500, reply.status)
                 }
                 val parsed = try {
                     Json.parse(reply.body)

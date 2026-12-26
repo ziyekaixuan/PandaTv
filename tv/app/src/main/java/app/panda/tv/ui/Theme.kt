@@ -546,7 +546,7 @@ object Theme {
         val m = metrics(ctx)
         val inset = m.rowFocusInset
         val marginH = (m.pageH - inset).coerceAtLeast(0)
-        alignLowEdge(grid, inset)
+        alignBothEdges(grid, inset)
         grid.setPadding(inset, padTopPx, inset, padBottomPx)
         return FrameLayout(ctx).apply {
             clipChildren = true
@@ -575,6 +575,14 @@ object Theme {
 
     fun alignLowEdge(grid: BaseGridView, offsetPx: Int) {
         grid.setWindowAlignment(BaseGridView.WINDOW_ALIGN_LOW_EDGE)
+        grid.setWindowAlignmentOffset(offsetPx)
+        grid.setWindowAlignmentOffsetPercent(BaseGridView.WINDOW_ALIGN_OFFSET_PERCENT_DISABLED)
+        grid.setItemAlignmentOffset(0)
+        grid.setItemAlignmentOffsetPercent(0f)
+    }
+
+    fun alignBothEdges(grid: BaseGridView, offsetPx: Int) {
+        grid.setWindowAlignment(BaseGridView.WINDOW_ALIGN_BOTH_EDGE)
         grid.setWindowAlignmentOffset(offsetPx)
         grid.setWindowAlignmentOffsetPercent(BaseGridView.WINDOW_ALIGN_OFFSET_PERCENT_DISABLED)
         grid.setItemAlignmentOffset(0)

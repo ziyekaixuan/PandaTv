@@ -12,7 +12,7 @@
 - Android 手机 / 平板（`android/`）：先运行 `npm run build:mobile` 打包统一 React 移动端前端并注入 `android/app/src/main/assets/web/`，再在 JDK 21 + Android SDK 37 环境下执行 `testDebugUnitTest`、`lintRelease`（`NewApi` 致命检查，保持 `minSdk = 24`）与 `assembleRelease`，并校验 APK 内的 `assets/web/index.html`、默认线路清单、原生/JavaScript 依赖许可。
 - iPhone 与 iPad 使用 `macos-26` ARM runner。每台 runner 构建移动端前端并同步至 `ios/App/WebBundle/`。[原生验证脚本](../ios/ci/test.sh) 准备本机 HTTPS 服务并生成 Xcode 工程。`simulator` 模式将手机和平板分配到两台 runner，各自编译一次，按可用的 iOS 主版本依次测试对应机型。完整 `PandaTests` 覆盖方向切换、代理、真实媒体解码、生产前端启动与布局。结果、截图和日志分别存放在 `ios-test-results-phone` 与 `ios-test-results-tablet`。冷启动、安装临时测试根证书和执行测试都有独立时限，测试私钥留在临时目录。
 - 手动触发时，`unit` 模式在 macOS 上执行 `PandaCoreTests`，使用同一 HTTPS 夹具，编译和测试各限时 3 分钟。临时 CA 公钥证书仅用于测试连接，保留 URLSession 的域名和证书校验。`none` 模式生成工程并校验打包。每次只生成一份兼容 iPhone 和 iPad 的未签名 arm64 真机 IPA（`UIDeviceFamily = [1, 2]`，最低系统 15.0）。模拟器模式由手机任务负责打包，发版等待两种设备的测试都通过。
-- Android TV（`tv/`）：先运行 `npm run build:tvbox` 构建随包的 QuickJS WASM host，再使用 JDK 21、从项目读取的 Gradle / Android SDK 版本、双端黄金向量一致性、单测、兼容性 lint、release APK。保持 `minSdk = 22`。
+- Android TV（`tv/`）：先运行 `npm run build:tvbox` 构建随包的 QuickJS WASM host，再使用 JDK 21 和项目指定的 Gradle / Android SDK 校验双端黄金向量、运行单测和兼容性 lint、构建 release APK。检查 APK 的 `minSdk = 21`，签名构建还会校验 Android 5.0 所需的 v1 签名。
 - 安装包上传到该次 Actions 运行的 Artifacts（`windows-dist`、`linux-dist`、`macos-dist`、`tv-dist`、`android-dist` 保留 14 天，`Panda-iOS-unsigned` 保留 30 天，测试诊断和截图保留 7 天）。自动 CI 的 APK 包标为 `-unsigned.apk`，仅供编译检查，不能作为正常安装包使用。
 
 各端安装包校验会检查随包附带的 `play-sources.json` 与仓库中的清单一致。应用运行时从 jsDelivr 刷新清单，下载失败时使用本机缓存或随包清单。

@@ -14,7 +14,6 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.annotation.OptIn
-import androidx.leanback.widget.BaseGridView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -111,7 +110,6 @@ class LiveScreen(ctx: Context, nav: Navigator, restored: Bundle? = null) : Scree
             addView(groups)
         }, LinearLayout.LayoutParams(-1, -2).apply { leftMargin = m.pageH; rightMargin = m.pageH })
         content.addView(Theme.framedHorizontalRow(ctx, row, Theme.dp(ctx, if (large) 110 else 104), Theme.dp(ctx, 10), Theme.dp(ctx, 6)))
-        row.setWindowAlignment(BaseGridView.WINDOW_ALIGN_BOTH_EDGE)
         root.addView(content, FrameLayout.LayoutParams(-1, -1))
         root.addView(LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL

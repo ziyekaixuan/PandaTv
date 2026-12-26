@@ -46,6 +46,9 @@ class MobileUpdaterTest {
         assertFalse(MobileUpdater.validateAsset(valid.copy(url = "https://evil.example.com/Panda-Android-1.2.2.apk")))
         assertFalse(MobileUpdater.validateAsset(valid.copy(size = 0L)))
         assertFalse(MobileUpdater.validateAsset(valid.copy(sha256 = "not-a-sha256")))
+        assertTrue(MobileUpdater.DEFAULT_PREFIXES.size >= 4)
+        assertEquals("", MobileUpdater.DEFAULT_PREFIXES.last())
+        assertTrue(MobileUpdater.DEFAULT_PREFIXES.dropLast(1).all { it.startsWith("https://") && it.endsWith("/") })
     }
 
     @Test

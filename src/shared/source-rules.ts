@@ -156,4 +156,10 @@ export class RemoteSourceRules extends RemoteManifest<SourceRules> {
   constructor(io: ManifestStorage) {
     super(io, parseSourceRules, rules => JSON.stringify(rules))
   }
+
+  async loadForSuggestions(): Promise<SourceRules> {
+    // Seed load() with the installed rules so a slow refresh cannot consume the search deadline.
+    await this.loadLocal()
+    return this.load()
+  }
 }

@@ -3,17 +3,17 @@ import { t } from '../contract/copy'
 import { SEARCH_QUERY_MAX } from '../contract/constants'
 import { dataCopy } from '../copy.extra'
 import type { Credit, Detail, LibraryPage, PersonInfo, SearchResults } from '../shared/api'
-import { TitleSearchIndex, initialQuery, suggestedSubjectIds, type InitialsDictionary } from '../shared/title-search'
+import { TitleSearchIndex, initialQuery, searchTopics, suggestedSubjectIds, type InitialsDictionary } from '../shared/title-search'
 import { DataError } from '../main/data/errors'
-import { librarySlice, mergeRecord, readLibrary, restoreRecord, type CatalogRecord } from '../main/data/catalog'
+import { librarySlice, mergeRecord, optionalRecommendations, readLibrary, readListedSubject, restoreRecord, type CatalogRecord } from '../main/data/catalog'
 import { searchPages, searchResponse, uniqueTitles, type SearchRows } from '../main/data/search'
+import { filmographySearch, personProfile, personWorkPage, suggestedPeople, worksResponse, type FindCredits, type ReadFilmography } from '../main/data/filmography'
 import { hotQueries, loadHotSearches } from '../main/data/hot-search'
 import {
   landscapePhoto,
   list,
   normalize,
   personId,
-  portraitUrl,
   positive,
   principalCredits,
   requiredArray,
@@ -57,11 +57,6 @@ interface Flight {
   controller: AbortController
   readers: number
   done: boolean
-}
-
-interface MobileSubject {
-  record: Normalized
-  portraits: Credit[]
 }
 
 export class MobileDoubanService {
@@ -166,10 +161,10 @@ export class MobileDoubanService {
             timeoutMs: 9500,
             signal,
           })
-          if (res.status === 404) throw new DataError('NOT_FOUND', 'Subject not found', false)
+          if (res.status === 404) throw new DataError('NOT_FOUND', 'Subject not found', false, res.status)
           if (res.status === 429) throw new DataError('RATE_LIMITED', 'Rate limited', true)
           if (res.status >= 500) throw new DataError('UPSTREAM', `Upstream ${res.status}`, true)
-          if (res.status < 200 || res.status >= 300) throw new DataError('UPSTREAM', `HTTP ${res.status}`, false)
+          if (res.status < 200 || res.status >= 300) throw new DataError('UPSTREAM', `HTTP ${res.status}`, false, res.status)
           let parsed: unknown
           try {
             parsed = JSON.parse(res.text)
@@ -439,38 +434,20 @@ export class MobileDoubanService {
     return { items, next: nextChannelCursor(state) }
   }
 
-  private async readSubject(rawId: string, signal?: AbortSignal): Promise<MobileSubject> {
+  private async readSubject(rawId: string, signal?: AbortSignal) {
     await this.ready
     const known = this.store.get(`db-${rawId}`)
-    const first: DoubanKind = known?.kind ?? 'movie'
-    let detail: MobileSubject | undefined
-    for (const kind of [first, first === 'movie' ? 'tv' : 'movie'] as DoubanKind[]) {
-      try {
-        detail = await this.fetchJson(
-          endpoint(`${kind}/${rawId}`),
-          DETAIL_TTL,
-          value => {
-            const normalized = normalize(value, kind)
-            if (!normalized || normalized.item.id !== `db-${rawId}`) throw new DataError('NOT_FOUND', 'Douban subject not found')
-            // Keep the title's own portraits in the response cache only. They
-            // also work when the optional credits request is unavailable.
-            const actors = list(row(value).actors)
-            const portraits = principalCredits({ items: actors }).people
-            return { record: normalized, portraits }
-          },
-          signal,
-        )
-        break
-      } catch (error) {
-        if (!(error instanceof DataError) || error.code !== 'NOT_FOUND' || kind !== first) throw error
-      }
-    }
-    if (!detail) throw new DataError('NOT_FOUND', 'Douban subject not found')
-    return detail
+    return readListedSubject(known, kind => this.fetchJson(endpoint(`${kind}/${rawId}`), DETAIL_TTL, value => {
+      const record = normalize(value, kind)
+      if (!record || record.item.id !== `db-${rawId}`) throw new DataError('NOT_FOUND', 'Douban subject not found')
+      const portraits = principalCredits({ items: list(row(value).actors) }).people
+      return { record, portraits }
+    }, signal), signal)
   }
 
   async subject(id: string, signal?: AbortSignal): Promise<MediaItem> {
-    const { record: detail } = await this.readSubject(subjectId(id), signal)
+    const { record: detail, fromListing } = await this.readSubject(subjectId(id), signal)
+    if (fromListing) return this.present(detail.item)
     const item = { ...detail.item, cast: detail.item.cast?.slice(0, LEAD_ACTORS) }
     return this.present(this.keep([{ ...detail, item }])[0]!)
   }
@@ -480,7 +457,8 @@ export class MobileDoubanService {
     const existing = this.detailFlights.get(rawId)
     if (existing) return existing
     const work = (async () => {
-      const { record: detail, portraits } = await this.readSubject(rawId)
+      const { record: detail, portraits = [], fromListing } = await this.readSubject(rawId)
+      if (fromListing) return this.present(detail.item)
       const path = `${detail.kind}/${rawId}`
       const [credits, photos] = await Promise.allSettled([
         this.fetchJson(endpoint(`${path}/credits`), DETAIL_TTL, principalCredits),
@@ -511,33 +489,20 @@ export class MobileDoubanService {
     return work
   }
 
+  private readonly readFilmography: ReadFilmography = (url, signal, validate) => this.fetchJson(url, SEARCH_TTL, validate, signal)
+
   async person(id: string): Promise<PersonInfo> {
     const rawId = personId(id)
-    return this.fetchJson(endpoint(`celebrity/${rawId}`), DETAIL_TTL, value => {
-      const source = row(value)
-      const cover = row(source.cover)
-      const name = text(source.title)
-      if (!name || name.length > 100) throw new DataError('INVALID_RESPONSE', 'Missing name in person response')
-      const photo = portraitUrl(row(cover.normal).url) ?? portraitUrl(row(cover.large).url)
-      return { id: rawId, name, ...(photo ? { photo: proxyImageUrl(photo) ?? undefined } : {}) }
-    })
+    const { name, photo } = await this.fetchJson(endpoint(`celebrity/${rawId}`), DETAIL_TTL, personProfile)
+    return { id: rawId, name, ...(photo ? { photo: proxyImageUrl(photo) ?? undefined } : {}) }
   }
 
   async personWorks(id: string, cursor?: string): Promise<Page<MediaItem>> {
     const rawId = personId(id)
-    if (cursor !== undefined && (!/^\d{1,5}$/.test(cursor) || Number(cursor) % PAGE_SIZE !== 0)) throw new DataError('INVALID_INPUT', 'Invalid works cursor')
-    const start = Number(cursor ?? 0)
-    const response = await this.fetchJson(
-      endpoint(`celebrity/${rawId}/works`, { start, count: PAGE_SIZE }),
-      LIST_TTL,
-      value => { requiredArray(value, 'works'); return row(value) },
-    )
-    const values = requiredArray(response, 'works').flatMap(entry => normalize(row(entry).work) ?? [])
-    const total = positive(response.total) ?? 0
-    return {
-      items: this.keep(values).map(it => this.present(it)),
-      next: start + PAGE_SIZE < total ? String(start + PAGE_SIZE) : null,
-    }
+    const page = await personWorkPage(rawId, cursor, start =>
+      this.fetchJson(endpoint(`celebrity/${rawId}/works`, { start, count: PAGE_SIZE }), LIST_TTL, worksResponse),
+      this.readFilmography, (name, signal) => this.searchRows(name, 50, true, 12, signal))
+    return { items: this.keep(page.items).map(it => this.present(it)), next: page.next }
   }
 
   async related(id: string): Promise<MediaItem[]> {
@@ -549,7 +514,7 @@ export class MobileDoubanService {
       endpoint(`${kind}/${rawId}/recommendations`, { count: 14 }),
       LIST_TTL,
       value => requiredArray(value),
-    )
+    ).catch(optionalRecommendations)
     return this.keep(
       values.flatMap(value => normalize(value, kind) ?? []).filter(value => value.item.id !== `db-${rawId}`).slice(0, 14),
     ).map(it => this.present(it))
@@ -630,28 +595,31 @@ export class MobileDoubanService {
     return this.titleIndexFlight
   }
 
-  private async searchRows(q: string, count: number, paginate: boolean): Promise<SearchRows> {
+  private async searchRows(q: string, count: number, paginate: boolean, maxPages = 4, signal?: AbortSignal): Promise<SearchRows> {
     const read = (start: number) => this.fetchJson(endpoint('search/movie', { q, start, count }), SEARCH_TTL, value => {
       requiredArray(value, 'items')
       if (text(row(value).banned)) throw new DataError('UPSTREAM', 'Search query was rejected')
       return row(value)
-    })
+    }, signal)
     try {
       const first = await read(0)
-      return searchPages(first, count, paginate ? read : undefined)
+      return searchPages(first, count, paginate ? read : undefined, maxPages)
     } catch (primaryError) {
+      signal?.throwIfAborted()
       if (primaryError instanceof DataError && primaryError.message === 'Search query was rejected') throw primaryError
       const hints = await this.fetchJson(
         `https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(q)}`,
         SEARCH_TTL,
         value => requiredArray(value),
+        signal,
       )
+      const people = paginate ? suggestedPeople(hints, q) : []
       const ids = suggestedSubjectIds(hints).slice(0, count)
-      const settled = await Promise.allSettled(ids.map(id => this.readSubject(id)))
+      const settled = await Promise.allSettled(ids.map(id => this.readSubject(id, signal)))
       const values = settled.flatMap(r => r.status === 'fulfilled' ? [r.value.record] : [])
       const failed = settled.find(r => r.status === 'rejected')
-      if (!values.length && failed) throw failed.reason
-      return { values, warning: failed?.reason ?? primaryError }
+      if (!values.length && failed && !people.length) throw failed.reason
+      return { values, warning: failed?.reason ?? primaryError, people }
     }
   }
 
@@ -659,25 +627,42 @@ export class MobileDoubanService {
     return (await this.searchResults(query)).items
   }
 
-  async searchResults(query: string, suggestions = false): Promise<SearchResults> {
+  async searchResults(query: string, suggestions = false, findCredits?: FindCredits): Promise<SearchResults> {
     const q = query.trim().slice(0, SEARCH_QUERY_MAX)
     if (!q) return { items: [] }
     const index = initialQuery(q) ? await this.loadTitleIndex().catch(() => undefined) : undefined
-    const terms = [q, ...(index?.terms(q, suggestions ? 3 : 5) ?? [])]
+    const terms = [...new Set([
+      q,
+      ...(index?.terms(q, suggestions ? 3 : 5) ?? []),
+      ...(index?.completeTerms(q, suggestions ? 3 : 5) ?? []),
+    ])]
     const count = suggestions ? 8 : 50
     const settled = await Promise.allSettled(terms.map(term => this.searchRows(term, count, !suggestions)))
-    const values: Normalized[] = []
+    const values: Array<{ value: Normalized; score: number }> = []
     let problem: unknown
-    for (const result of settled) {
+    for (const [i, result] of settled.entries()) {
       if (result.status === 'rejected') { problem ??= result.reason; continue }
       problem ??= result.value.warning
-      values.push(...result.value.values)
+      const related = searchTopics.has(terms[i])
+      for (const value of result.value.values) {
+        const score = index?.scoreTitles([value.item.title, value.item.originalTitle, ...(value.aliases ?? [])], q) ?? 0
+        if (terms.length === 1 || related || Number.isFinite(score)) values.push({ value, score })
+      }
     }
-    const ordered = index ? values.map(value => ({ value, score: index.scoreTitles([value.item.title, value.item.originalTitle, ...(value.aliases ?? [])], q) }))
-      .filter(entry => terms.length === 1 || Number.isFinite(entry.score))
-      .sort((a, b) => a.score - b.score).map(entry => entry.value) : values
-    const items = this.keep(uniqueTitles(ordered).slice(0, suggestions ? 8 : 200)).map(it => this.present(it))
-    return searchResponse(items, problem)
+    const ordered = values.sort((a, b) => a.score - b.score).map(entry => entry.value)
+    if (suggestions) {
+      const items = this.keep(uniqueTitles(ordered).slice(0, 8)).map(it => this.present(it))
+      return searchResponse(items, problem)
+    }
+    if (settled[0]?.status === 'rejected' && !ordered.length) return searchResponse([], problem)
+    await this.ready
+    const primary = settled[0]?.status === 'fulfilled' ? settled[0].value : undefined
+    const matches = await filmographySearch(q, { ...primary, values: ordered }, this.store.values(),
+      this.readFilmography, problem ? undefined : findCredits, (name, signal) => this.searchRows(name, 50, true, 12, signal))
+    const items = this.keep(uniqueTitles(matches.values).slice(0, 200)).map(it => this.present(it))
+    const result = searchResponse(items, problem ?? matches.warning)
+    if (matches.actors) result.actors = matches.actors
+    return result
   }
 
   async suggest(query: string): Promise<MediaItem[]> {
@@ -688,7 +673,7 @@ export class MobileDoubanService {
     const q = query.trim()
     if (!initialQuery(q)) return []
     try {
-      return (await this.loadTitleIndex()).hints(q)
+      return (await this.loadTitleIndex()).completeTerms(q)
     } catch {
       return []
     }

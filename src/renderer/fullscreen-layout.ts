@@ -5,15 +5,14 @@ const isLandscape = () => window.matchMedia('(orientation: landscape)').matches
 
 /**
  * Keeps the fullscreen layout in place until the native orientation switch matches.
- * Entering fullscreen on a portrait phone waits for landscape instead of flashing a
- * portrait fullscreen frame; leaving waits for the pre-fullscreen orientation instead
- * of briefly showing the landscape inline split view next to the rotating player.
+ * Android phones can show the CSS-rotated player until the native window turns.
+ * On exit keep the player fullscreen until the previous inline orientation returns.
  */
 export function useFullscreenLayout(desired: boolean, inherited?: boolean): boolean {
   const mobile = isMobilePlatform(window.panda?.app.platform)
   const rotatedPhone = mobile && window.panda?.app.platform === 'android' && Math.min(window.innerWidth, window.innerHeight) < 600
-  const managed = mobile && !rotatedPhone && inherited === undefined
-  const [view, setView] = useState(() => managed ? desired && isLandscape() : desired)
+  const managed = mobile && inherited === undefined
+  const [view, setView] = useState(() => desired && (!managed || rotatedPhone || isLandscape()))
   const returnLandscape = useRef(managed && isLandscape())
 
   // Remember the inline orientation only while the inline layout is actually shown;
@@ -55,7 +54,7 @@ export function useFullscreenLayout(desired: boolean, inherited?: boolean): bool
         if (!done && isLandscape() === targetLandscape) finish()
       })
     }
-    if (orientation.matches === targetLandscape) finish()
+    if ((desired && rotatedPhone) || orientation.matches === targetLandscape) finish()
     else {
       window.addEventListener('resize', check)
       window.addEventListener('orientationchange', check)
@@ -75,7 +74,7 @@ export function useFullscreenLayout(desired: boolean, inherited?: boolean): bool
       window.removeEventListener('orientationchange', check)
       orientation.removeEventListener?.('change', check)
     }
-  }, [managed, desired])
+  }, [managed, desired, rotatedPhone])
 
-  return inherited ?? (rotatedPhone ? desired : mobile ? view : desired)
+  return inherited ?? (mobile ? view : desired)
 }

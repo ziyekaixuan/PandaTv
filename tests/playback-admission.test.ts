@@ -86,6 +86,16 @@ afterEach(async () => {
 })
 
 describe('source admission and selection ownership', () => {
+  it('refreshes a confirmed empty catalogue for an immediate player retry', async () => {
+    const client = await service(['a'])
+    transport.getText.mockResolvedValue({ text: JSON.stringify({ list: [], pagecount: 1 }) })
+    await expect(client.resolve(movie, 1)).rejects.toThrow(extra.noEpisode)
+    catalogue()
+    transport.openPublic.mockImplementation(async url => response(url))
+    await expect(client.resolve(movie, 1, undefined, true, {}, undefined, undefined, true, { userRetry: true }))
+      .resolves.toMatchObject({ sourceKey: 'a' })
+  })
+
   it('returns one actionable error when the sole uploaded script receives HTTP 403', async () => {
     const routes = new DrpyRoutes({ read: () => null, write: () => {} }, async () => { throw Error('Unexpected import') })
     await routes.setEnabled(false)

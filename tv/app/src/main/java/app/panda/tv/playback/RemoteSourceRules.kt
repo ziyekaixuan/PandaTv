@@ -10,6 +10,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
@@ -31,6 +32,12 @@ class RemoteSourceRules(
         SourceRulesLoader::validate, SourceRules::version, report, fetch, bundled, overrideFile, updated)
 
     suspend fun load(): SourceRules = rules.load()
+
+    suspend fun loadForSuggestions(): SourceRules = withContext(Dispatchers.IO) {
+        // Seed the current manifest so load() can return it while refreshing in the background.
+        rules.local()
+        rules.load()
+    }
 }
 
 internal class RemoteManifest<Manifest : Any>(

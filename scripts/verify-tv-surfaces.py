@@ -332,14 +332,14 @@ def main():
         move("搜索")
         key("enter")
         helper.wait_for(device, helper.has_keypad)
-        key("enter")
         tree = snap("keypad-focused")
-        assert focused(tree)["text"] == "A", "Editing did not enter the keypad"
+        assert focused(tree)["text"] == "A", "Search did not focus the first key"
         key("enter")
+        assert helper.search_input(nodes()) == "A", "The keypad did not enter A"
         key("back")
         tree = snap("keypad-back")
-        assert any(node["class"] == "android.widget.EditText" for node in tree), "Back exited Search while the keypad owned focus"
-        assert focused(tree)["class"] == "android.widget.EditText", "Keypad Back did not restore the field"
+        assert helper.search_input(tree) == "", "Back did not clear the search field"
+        assert helper.has_keypad(tree) and focused(tree)["text"] == "A", "Back lost keypad focus"
         key("back")
         tree = snap("search-back")
         assert not any(node["class"] == "android.widget.EditText" for node in tree) and "搜索" in focused(tree)["childTexts"], "Second Back did not restore the Search launcher"

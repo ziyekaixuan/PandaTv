@@ -53,6 +53,12 @@ def main():
             helper.run_adb("shell", binary, "-D", "OUTPUT", "-m", "owner", "--uid-owner", uid, "-j", "DROP")
         blocked.clear()
 
+    def retry_finished(nodes):
+        cards = helper.search_cards(nodes)
+        if cards:
+            return any(card["focused"] and "三体" in card["childTexts"][0] for card in cards)
+        return "重试" in helper.texts(nodes)
+
     with tempfile.TemporaryDirectory(prefix="panda-tv-error-") as scratch:
         backup = Path(scratch) / "user-state.json"
         backup.write_text(original, encoding="utf-8")
@@ -89,11 +95,9 @@ def main():
                     retry_started = time.monotonic()
                     helper.key("enter", wait=.1)
                     helper.wait_for(device, lambda nodes: "重试" not in helper.texts(nodes), timeout=3, interval=.1)
-                    helper.wait_for(device, lambda nodes: "重试" in helper.texts(nodes) or any(
-                        node["focusable"] and node["cy"] > 250 and "三体" in node["childTexts"] for node in nodes
-                    ), timeout=60)
+                    _, recovered = helper.wait_for(device, retry_finished, timeout=60)
                     result = snapshot(f"search-recovered-{number}")
-                    if "重试" in result["texts"]:
+                    if not helper.search_cards(recovered):
                         assert "没有找到相关内容" not in result["texts"], "Retry swallowed a second network failure"
                         report["unavailable"].append({"name": "network-recovery", "round": number, "state": result,
                                                        "reason": "The unblocked metadata service remained unavailable; no recovered result was observed."})

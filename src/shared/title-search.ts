@@ -1,3 +1,7 @@
+// Studio and franchise names can be absent from the films' titles. General genre
+// tags would crowd out exact title suggestions on short initials such as ST.
+export const searchTopics: ReadonlySet<string> = new Set(['漫威', '迪士尼', '皮克斯', '吉卜力', '梦工厂', '高达', '柯南', '哆啦A梦']);
+
 /** Shared title vocabulary. A match only supplies a query for real metadata, never a film. */
 export interface InitialsDictionary {
   version: number;
@@ -5,7 +9,7 @@ export interface InitialsDictionary {
   variants: { [code: string]: string };
   readings?: Record<string, string[]>;
 }
-interface TitleEntry { title: string; key: string; variants: string }
+interface TitleEntry { title: string; key: string; variants: string; displayTitle?: string; topic?: boolean }
 export interface TitleMatch { score: number; offset: number; length: number }
 
 /** Public suggestions are identity hints. Their generic "movie" type is not media metadata. */
@@ -122,14 +126,10 @@ export class TitleSearchIndex {
     const lines = titles.replace(/\r\n?/g, '\n').split('\n');
     if (lines[0] !== '# Panda title index v1') throw new Error('Invalid title vocabulary');
     this.generatedAt = lines[1]?.replace(/^# /, '') ?? '';
-    let size = 0;
-    for (const line of lines.slice(2)) {
-      const [key, variants, title] = line.split('\t');
-      if (!title || !/^[a-z0-9]{2,160}$/.test(key)) continue;
-      const plain = titleCharacters(title).join('');
-      const entry = { title: plain, key, variants };
+    const index = (entry: TitleEntry) => {
+      const { key, variants, title } = entry;
       const letters = variants ? variants.split('|') : key;
-      const lower = plain.toLowerCase();
+      const lower = title.toLowerCase();
       const add = (pair: string) => {
         const bucket = this.pairs.get(pair);
         if (!bucket) this.pairs.set(pair, [entry]);
@@ -144,6 +144,16 @@ export class TitleSearchIndex {
           else for (const next of readings(lower[i + 1], dictionary)) add(word + next[0]);
         }
       }
+    };
+    for (const title of searchTopics) {
+      const letters = titleCharacters(title).map(character => characterLetters(character, dictionary));
+      index({ title, displayTitle: title, key: letters.map(group => group[0]).join(''), variants: letters.join('|'), topic: true });
+    }
+    let size = 0;
+    for (const line of lines.slice(2)) {
+      const [key, variants, title] = line.split('\t');
+      if (!title || !/^[a-z0-9]{2,160}$/.test(key)) continue;
+      index({ title: titleCharacters(title).join(''), displayTitle: title, key, variants });
       size++;
     }
     this.size = size;
@@ -154,14 +164,28 @@ export class TitleSearchIndex {
   }
 
   terms(input: string, limit = 6): string[] {
+    return this.findTerms(input, limit, false)
+  }
+
+  completeTerms(input: string, limit = 6): string[] {
+    return this.findTerms(input, limit, true)
+  }
+
+  private findTerms(input: string, limit: number, complete: boolean): string[] {
     const query = initialQuery(input);
     if (!query || limit <= 0) return [];
     const expression = variantExpression(query);
     const found: Array<{ term: string; score: number }> = [];
     for (const entry of this.pairs.get(query.slice(0, 2)) ?? []) {
       const match = entryMatch(entry, query, expression, this.dictionary);
-      if (!match || (found.length === limit && match.score >= found[limit - 1].score)) continue;
-      const term = entry.title.slice(match.offset, match.offset + match.length);
+      if (!match || (entry.topic && match.length !== entry.title.length)) continue;
+      if (found.length === limit && match.score >= found[limit - 1].score) continue;
+      // A partial pinyin match identifies a title, so metadata search also
+      // needs the complete vocabulary entry. Searching only the matched
+      // fragment can produce an empty result for a real title.
+      const term = complete
+        ? entry.displayTitle ?? entry.title
+        : entry.title.slice(match.offset, match.offset + match.length);
       if (!/[〇\u3400-\u9FFF\uF900-\uFAFF]/.test(term)) continue;
       const previous = found.findIndex(row => row.term === term);
       if (previous >= 0) {

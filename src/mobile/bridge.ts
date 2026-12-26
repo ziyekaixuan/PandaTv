@@ -38,6 +38,8 @@ export async function installMobileBridge(): Promise<PandaBridge> {
   const withRoutes = <T>(call: (routes: CustomRoutes) => Promise<T>) => getRoutes().then(call)
   const withDrpy = <T>(call: (drpy: DrpyRoutes) => Promise<T>) => getDrpy().then(call)
   const withPlayback = <T>(call: (playback: MobilePlaybackService) => Promise<T>) => getPlayback().then(call)
+  const searchResults = (q: string) => douban.searchResults(q, false, (query, signal) =>
+    withPlayback(playback => playback.findCredits(query, signal)))
   let danmu: Promise<InstanceType<typeof import('../main/danmu/service').DanmuService>> | undefined
   const danmuStarts = new Map<string, AbortController>()
   const updater = createMobileUpdater()
@@ -116,14 +118,14 @@ export async function installMobileBridge(): Promise<PandaBridge> {
       byIds: ids => douban.byIds(ids),
       libraryPage: (ids, cursor, request, cachedOnly) => douban.libraryPage(ids, cursor, request, cachedOnly),
       cancelLibrary: async request => { douban.cancelLibrary(request) },
-      search: q => douban.search(q),
-      searchResults: q => douban.searchResults(q),
+      search: async q => (await searchResults(q)).items,
+      searchResults,
       suggest: q => douban.suggest(q),
       titleHints: q => douban.titleHints(q),
       hotSearches: () => douban.hotSearches(),
       person: id => douban.person(id),
       personWorks: (id, cursor) => douban.personWorks(id, cursor),
-      availability: (id, episode, key) => withPlayback(playback => playback.availability(id, episode, key)),
+      availability: (id, episode, key, userRetry) => withPlayback(playback => playback.availability(id, episode, key, userRetry)),
       playback: (id, episode, quality, episodeKey) => withPlayback(playback => playback.playback(id, episode, quality, episodeKey)),
       retryPlayback: (id, episode, quality, failure) => withPlayback(playback => playback.retryPlayback(id, episode, quality, failure)),
       sources: (id, episode, episodeKey) => withPlayback(playback => playback.sources(id, episode, episodeKey)),
@@ -209,13 +211,6 @@ export async function installMobileBridge(): Promise<PandaBridge> {
         emitWindowState()
         return fullscreenRequest
       },
-      ...(cfg.platform === 'android' ? {
-        requestNativeFullscreenOrientation: async () => {
-          await fullscreenRequest.catch(() => {})
-          if (!windowState.fullscreen || !appliedFullscreen) return
-          await nativeAction('fullscreen-orientation', {})
-        },
-      } : {}),
       getState: async () => ({ ...windowState }),
       subscribe: listener => {
         windowListeners.add(listener)

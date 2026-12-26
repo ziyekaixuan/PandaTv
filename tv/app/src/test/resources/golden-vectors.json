@@ -54,6 +54,16 @@
     }
   ],
   "titleSearch": {
+    "topics": [
+      "漫威",
+      "迪士尼",
+      "皮克斯",
+      "吉卜力",
+      "梦工厂",
+      "高达",
+      "柯南",
+      "哆啦A梦"
+    ],
     "suggestions": [
       {
         "input": [
@@ -189,6 +199,25 @@
         "query": "x",
         "initial": null,
         "terms": []
+      },
+      {
+        "query": "MW",
+        "initial": "mw",
+        "terms": [
+          "漫威",
+          "魔物",
+          "魅味",
+          "谜误",
+          "魔屋",
+          "美味"
+        ]
+      },
+      {
+        "query": "man wei",
+        "initial": "manwei",
+        "terms": [
+          "漫威"
+        ]
       },
       {
         "query": "la bi xiao xin",
