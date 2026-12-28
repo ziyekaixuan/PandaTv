@@ -1,16 +1,20 @@
 import { test, expect, _electron, type ElectronApplication, type Page } from '@playwright/test'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
-import { choose, clickPlayerControl, playing, resize, screenshot } from './quality-desktop'
+import { choose, clickPlayerControl, desktopTestWindow, playing, resize, screenshot } from './quality-desktop'
 import { extra } from '../src/copy.extra'
+import { createTempRun } from '../scripts/temp-manager.cjs'
+import { installPerformanceProbe, recordPerformance } from './quality-performance'
 
 let app: ElectronApplication, page: Page, dir: string
+let run: ReturnType<typeof createTempRun>
 const errors: string[] = []
 const logs: Array<{ at: number; process: string; message: string }> = []
 test.beforeEach(async ({}, info) => {
-  dir = resolve('.tmp/quality-live', info.title.replace(/[^a-z0-9]/gi, '-').slice(0, 60) + '-' + Date.now())
-  mkdirSync(dir, { recursive: true }); errors.length = 0; logs.length = 0
+  run = createTempRun('quality-live', info.title.replace(/[^a-z0-9]/gi, '-').slice(0, 60))
+  dir = resolve(run.path); errors.length = 0; logs.length = 0
+  info.annotations.push({ type: '_fixture-evidence', description: dir })
   const env: Record<string, string> = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined))
   for (const key of ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'PANDA_E2E_NETWORK_ORIGIN', 'PANDA_SOURCE_CONFIG', 'ELECTRON_RENDERER_URL']) delete env[key]
   env.PANDA_USER_DATA_DIR = join(dir, 'user-data')
@@ -19,9 +23,10 @@ test.beforeEach(async ({}, info) => {
   const executablePath = process.env.PANDA_E2E_EXECUTABLE ? resolve(process.env.PANDA_E2E_EXECUTABLE) : undefined
   app = await _electron.launch({ executablePath, args: [...extraArgs, ...audioArgs, ...(executablePath ? [] : [process.cwd()])], env, cwd: process.cwd(), timeout: 30000 })
   app.on('console', message => logs.push({ at: Date.now(), process: 'main', message: message.text() }))
-  page = await app.firstWindow()
+  page = await desktopTestWindow(app)
   page.on('console', message => logs.push({ at: Date.now(), process: 'renderer', message: message.text() }))
   page.on('pageerror', error => errors.push(String(error)))
+  await installPerformanceProbe(page)
   await page.evaluate(() => {
     const events: Array<Record<string, unknown>> = []
     ;(window as unknown as { qualityMediaEvents: typeof events }).qualityMediaEvents = events
@@ -40,18 +45,33 @@ test.beforeEach(async ({}, info) => {
   }, null, 2))
 })
 test.afterEach(async ({}, info) => {
-  if (!app) return
-  if (info.status !== info.expectedStatus) await screenshot(page, join(dir, 'failure.png')).catch(() => {})
-  writeFileSync(join(dir, 'page-errors.json'), JSON.stringify(errors))
-  const metrics = await page.evaluate(async () => ({ context: { platform: window.panda.app.platform, device: 'desktop-x64', network: 'live', mode: 'live' },
-    events: [...(await window.panda.sources.metrics()).events, ...performance.getEntriesByName('panda.playback').map(entry => (entry as PerformanceMeasure).detail)],
-    health: await window.panda.sources.health(),
-  })).catch(() => undefined)
-  if (metrics) writeFileSync(join(dir, 'playback-metrics.json'), JSON.stringify(metrics, null, 2))
-  const mediaEvents = await page.evaluate(() => (window as unknown as { qualityMediaEvents?: unknown }).qualityMediaEvents ?? []).catch(() => [])
-  writeFileSync(join(dir, 'media-events.json'), JSON.stringify(mediaEvents, null, 2))
-  writeFileSync(join(dir, 'runtime-logs.json'), JSON.stringify(logs.map(value => ({ ...value, message: value.message.replace(/https?:\/\/\S+/g, '<redacted-url>') })), null, 2))
-  try { expect(errors).toEqual([]) } finally { await app.close() }
+  if (!run) return
+  let success = false
+  try {
+    writeFileSync(join(dir, 'page-errors.json'), JSON.stringify(errors))
+    if (!page || page.isClosed()) return
+    const metrics = await page.evaluate(async () => ({ context: { platform: window.panda.app.platform, device: 'desktop-x64', network: 'live', mode: 'live' },
+      events: [...(await window.panda.sources.metrics()).events, ...performance.getEntriesByName('panda.playback').map(entry => (entry as PerformanceMeasure).detail)],
+      health: await window.panda.sources.health(),
+    })).catch(() => undefined)
+    if (metrics) writeFileSync(join(dir, 'playback-metrics.json'), JSON.stringify(metrics, null, 2))
+    const mediaEvents = await page.evaluate(() => (window as unknown as { qualityMediaEvents?: unknown }).qualityMediaEvents ?? []).catch(() => [])
+    writeFileSync(join(dir, 'media-events.json'), JSON.stringify(mediaEvents, null, 2))
+    writeFileSync(join(dir, 'runtime-logs.json'), JSON.stringify(logs.map(value => ({ ...value, message: value.message.replace(/https?:\/\/\S+/g, '<redacted-url>') })), null, 2))
+    await recordPerformance(page, info)
+    expect(errors).toEqual([])
+    success = info.status === info.expectedStatus
+  } finally {
+    if (!success && page && !page.isClosed()) await screenshot(page, join(dir, 'failure.png')).catch(() => {})
+    try {
+      await app?.close()
+    } catch (error) {
+      success = false
+      throw error
+    } finally {
+      run.finalize({ success })
+    }
+  }
 })
 
 test('real metadata initials filters paging and detail navigation', async () => {

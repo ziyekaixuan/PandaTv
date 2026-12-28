@@ -289,7 +289,8 @@ export class DanmuService {
       if (signal.aborted) return null
       const episodes = await this.getCandidateEpisodes(candidate, signal)
       if (signal.aborted) return null
-      const link = pickEpisodeLink(episodes, request.episode, request.episodeTitle, request.type === 'movie')
+      const variety = request.type ? request.type === 'variety' : candidate.type?.includes('综艺')
+      const link = pickEpisodeLink(episodes, request.episode, request.episodeTitle, request.type === 'movie', variety)
       if (!link) return null
       let raw = await this.adapters[candidate.platform].comments(link.url, signal, range)
       if (signal.aborted) return null
@@ -369,6 +370,7 @@ export class DanmuService {
 
       const cacheKey = [
         request.workId ?? queryTitle,
+        request.type ?? '',
         request.keyword ?? '',
         request.episode,
         request.episodeTitle ?? '',

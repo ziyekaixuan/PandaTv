@@ -1,17 +1,25 @@
 import { test, expect } from '@playwright/test'
 import { join } from 'node:path'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { choose, clickPlayerControl, clickPlayerLocator, contrast, fixtureDesktop, openFixturePlayer, playing, resize, screenshot, windowScreenshot } from './quality-desktop'
+import { choose, clickPlayerControl, clickPlayerLocator, contrast, fixtureDesktop, hoverPlayerLocator, openFixturePlayer, playing, resize, screenshot, windowScreenshot } from './quality-desktop'
 import { fixtureSourceRules } from './quality-network'
 import { fmt, t } from '../src/contract/copy'
 import { extra } from '../src/copy.extra'
+import { recordPerformance } from './quality-performance'
 
 let desktop: Awaited<ReturnType<typeof fixtureDesktop>>
-test.beforeEach(async ({}, info) => { desktop = await fixtureDesktop(info.title.replace(/[^a-z0-9]/gi, '-').slice(0, 60)) })
+test.beforeEach(async ({}, info) => { desktop = await fixtureDesktop(info) })
 test.afterEach(async ({}, info) => {
-  if (!desktop) return
-  if (info.status !== info.expectedStatus) await screenshot(desktop.page, join(desktop.dir, 'failure.png')).catch(() => {})
-  try { expect(desktop.errors).toEqual([]) } finally { await desktop.close() }
+  if (desktop?.info !== info) return
+  let success = false
+  try {
+    await recordPerformance(desktop.page, info)
+    expect(desktop.errors).toEqual([])
+    success = info.status === info.expectedStatus
+  } finally {
+    if (!success) await screenshot(desktop.page, join(desktop.dir, 'failure.png')).catch(() => {})
+    await desktop.close(success)
+  }
 })
 
 test('desktop remains responsive after diagnostic streams report a broken pipe', async () => {
@@ -591,6 +599,12 @@ test('a named episode keeps its media and resume time after a late catalogue pre
     release()
     await expect(page.locator('.player__ep')).toContainText('第2集 · 序章')
     expect(await video.evaluate(v => (v as HTMLVideoElement).currentSrc)).toBe(original)
+    await page.keyboard.press('k')
+    await playing(page, 46)
+    await page.keyboard.press('k')
+    await expect(video).toHaveJSProperty('paused', true)
+    await expect.poll(() => page.evaluate(() => window.panda.user.get().then(s => s.history[0]?.position))).toBeGreaterThanOrEqual(46)
+    expect(await page.evaluate(() => window.panda.user.get().then(s => s.history[0]))).toMatchObject({ episode: 2, episodeKey: saved.episodeKey })
     await clickPlayerControl(page, '返回')
     await page.locator('.detail__actions').waitFor()
     // Reopen the record written before the other catalogue arrived.
@@ -729,7 +743,7 @@ test('HLS recovery resumes at the requested position and can reuse a repaired li
   await playing(page, 70)
 
   // The replacement started at the requested position and has no buffer at the beginning.
-  await seek.hover()
+  await hoverPlayerLocator(page, seek)
   network.state.sources[alternate] = 'offline'
   await seek.press('Home')
   await expect.poll(() => page.locator('.player__video').evaluate(video => (video as HTMLVideoElement).currentTime)).toBeLessThan(3)
@@ -865,6 +879,19 @@ test('a switch preserves the seek made while its probe is pending', async () => 
       capability: 'frames', samples: [{ offsetSeconds: 0, valid: true, similarity: 1 }], elapsedMs: 100 })
   }, [info.current!, target.key])
   expect(seeded.verified).toBe(true)
+  const handoff = page.locator('canvas.player__handoff')
+  // A cached switch can present the replacement before the next polling tick.
+  const snapshot = await handoff.evaluateHandle((canvas: HTMLCanvasElement) => {
+    const size = { width: 0, height: 0 }
+    const observer = new MutationObserver(() => {
+      if (!canvas.hasAttribute('data-visible')) return
+      size.width = canvas.width
+      size.height = canvas.height
+      observer.disconnect()
+    })
+    observer.observe(canvas, { attributeFilter: ['data-visible'] })
+    return size
+  })
   const release = network.holdProbe(target.key)
   const original = await page.locator('.player__video').evaluate(node => (node as HTMLVideoElement).currentSrc)
   try {
@@ -881,6 +908,13 @@ test('a switch preserves the seek made while its probe is pending', async () => 
   }, original)
   await expect(page.locator('.osd[data-open]')).toHaveText(extra.lineSwitched)
   expect(await page.evaluate(() => window.panda.data.sources('db-1001', 1).then(s => s.current))).toBe(target.key)
+  const size = await snapshot.jsonValue()
+  await snapshot.dispose()
+  expect(size.width).toBeGreaterThan(0)
+  expect(size.height).toBeGreaterThan(0)
+  await expect(handoff).not.toHaveAttribute('data-visible', '')
+  await expect(handoff).toHaveJSProperty('width', 0)
+  await expect(handoff).toHaveJSProperty('height', 0)
   await screenshot(page, join(dir, 'switch-after-seek.png'))
 })
 
@@ -1015,6 +1049,30 @@ test('real HLS decoding completes episode source seek exit and resume transition
   writeFileSync(join(dir, 'playback-cycle.json'), JSON.stringify({ history, quality: await page.locator('.player__video').evaluate(v => ({ frames: (v as HTMLVideoElement).getVideoPlaybackQuality().totalVideoFrames, dropped: (v as HTMLVideoElement).getVideoPlaybackQuality().droppedVideoFrames })) }, null, 2))
 })
 
+test('new detail tags prune cached channel and home cards without hiding search or playback', async () => {
+  const { page, network } = desktop
+  network.state.taggedTvDetail = true
+  const main = page.locator('main')
+  const card = main.locator('a.card__link[href="#/detail/db-2001"]')
+  await page.evaluate(() => { location.hash = '#/channel/tv' })
+  await card.first().click()
+  await expect(main.locator('.detail__title')).toHaveText('回归剧集')
+  await page.evaluate(() => { location.hash = '#/channel/tv' })
+  await expect(main.locator('[data-id="db-2002"]')).toBeVisible()
+  await expect(card).toHaveCount(0)
+  await page.evaluate(() => { location.hash = '#/' })
+  await expect(main.locator('.hero__title')).toBeVisible()
+  await expect(card).toHaveCount(0)
+  await expect(main.locator('a.rank__item[href="#/detail/db-2001"]')).toHaveCount(0)
+  const input = page.locator('.field__input')
+  await input.fill('回归剧集')
+  await input.press('Enter')
+  await main.locator('.feature__title a[href="#/detail/db-2001"]').click()
+  await main.locator('.detail__actions a.btn--primary').click()
+  await playing(page, 1)
+  await expect(page.locator('.player__title')).toHaveText('回归剧集')
+})
+
 test('desktop resolves missing titles through a public credit and lists actor sources on demand', async () => {
   const { page, dir, network } = desktop
   // The first lookup reads the installed manifest while the CDN refresh is pending.
@@ -1057,6 +1115,21 @@ test('desktop actor source retry refreshes an empty catalogue immediately', asyn
   await expect.poll(() => page.locator('.player__video').evaluate((v: HTMLVideoElement) => v.currentTime), { timeout: 10000 }).toBeGreaterThan(0)
 })
 
+test('a movie search previews the exact match over IPC before the catalogues reply', async () => {
+  const { page, network, dir } = desktop
+  writeFileSync(join(dir, 'user-data', 'default-sources-v1.json'), JSON.stringify(fixtureSourceRules))
+  const release = (['a', 'b', 'c'] as const).map(source => network.holdCatalogue(source))
+  try {
+    await page.evaluate(() => { location.hash = '#/search?q=' + encodeURIComponent('回归影片') })
+    await expect.poll(() => network.calls.some(call => call.host.includes('.catalog.qa.') && call.q === '回归影片')).toBe(true)
+    const match = page.locator('main .feature__title a')
+    await expect(match).toHaveAttribute('href', '#/detail/db-1001', { timeout: 1500 })
+    await match.click()
+    await expect(page).toHaveURL(/#\/detail\/db-1001$/)
+  } finally { for (const resume of release) resume() }
+  await expect(page.locator('.detail__title')).toHaveText('回归影片')
+})
+
 test('partial search crosses the desktop bridge and retry keeps the selected results on screen', async () => {
   const { page, network } = desktop
   network.state.searchUnavailable = true
@@ -1077,6 +1150,8 @@ test('partial search crosses the desktop bridge and retry keeps the selected res
 
 test('offline metadata becomes an actionable error and retry returns results with keyboard focus', async () => {
   const { page, network, dir } = desktop
+  // Let the home feed finish before taking the metadata service offline for search.
+  await page.locator('.shelf a[href="#/channel/doc"]').waitFor({ state: 'attached' })
   network.state.metadataOffline = true
   await page.keyboard.press('Control+k')
   await page.getByRole('combobox').fill('回归')
@@ -1153,6 +1228,9 @@ test('search dismissal restores the submitted query and one back returns to the 
 
 test('search suggestions modal cancellation and favorite state use real IPC and persist across reload', async () => {
   const { page, dir } = desktop
+  // Let the initial feed settle so this interaction measures search rendering,
+  // instead of competing with the first home-page layout and image work.
+  await page.locator('.shelf a[href="#/channel/doc"]').waitFor({ state: 'attached' })
   await page.keyboard.press('Control+k')
   await page.getByRole('combobox').fill('回归')
   await page.locator('.suggest__item').first().waitFor()

@@ -66,8 +66,6 @@ export default defineConfig({
   base: './',
   plugins: [react(), mobileDialogFocus(), legacy({
     targets: ['Chrome >= 52'],
-    additionalLegacyPolyfills: ['abortcontroller-polyfill/dist/abortcontroller-polyfill-only'],
-    additionalModernPolyfills: ['abortcontroller-polyfill/dist/abortcontroller-polyfill-only'],
     modernPolyfills: true,
   }), copyMobileResources()],
   css: { postcss: { plugins: [logical(), expandIs(), cascadeLayers()] } },

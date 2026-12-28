@@ -18,15 +18,19 @@ object HotSearch {
                 Json.list(c["content"]).flatMap { grp -> Json.list(Json.row(grp)["content"]) }
             } else emptyList()
         }
+        var verified = false
         val result = entries.mapNotNull { entry ->
             val value = Json.row(entry)
             val heat = Json.row(value["hotScore"])
             val title = Json.text(value["title"]) ?: return@mapNotNull null
             val score = Json.positive(heat["value"]) ?: return@mapNotNull null
             if (value["Sa"] != "fyb_$board" || title.length > 100 || heat["desc"] != "热搜指数") return@mapNotNull null
+            verified = true
+            val genres = Json.text(Json.list(value["desc"]).firstOrNull())?.split('|')?.getOrNull(1)
+            if (genres != null && Normalize.hideFromRecommendations(listOf(genres))) return@mapNotNull null
             HotQuery(title, score)
         }
-        if (result.isEmpty()) {
+        if (!verified) {
             throw DataError(DataErrorCode.INVALID_RESPONSE, "No verified movie search queries")
         }
         return result

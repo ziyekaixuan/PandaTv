@@ -1,6 +1,7 @@
 package app.panda.mobile
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.res.Configuration
 import android.content.Intent
@@ -16,6 +17,7 @@ import android.os.Looper
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.OrientationEventListener
 import android.view.View
 import android.view.WindowManager
 import android.webkit.WebChromeClient
@@ -49,7 +51,35 @@ class MainActivity : Activity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var webFullscreen = false
+    private var webFullscreenLocked = false
     private var orientationBeforeFullscreen: Int? = null
+    // Display rotation stalls the video surface on older phones and on Huawei
+    // WebView 114 even with ample memory. Keep the portrait window on these phones.
+    private enum class PlayerRotation { SYSTEM, INSTANT, ANIMATED }
+    private val playerRotation by lazy {
+        if (!isPhone()) return@lazy PlayerRotation.SYSTEM
+        val memory = getSystemService(ActivityManager::class.java)
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q ||
+            memory?.isLowRamDevice == true || (memory != null && memory.memoryClass <= 128)
+        ) return@lazy PlayerRotation.INSTANT
+        val provider = WebView.getCurrentWebViewPackage()
+        if (provider?.packageName == "com.huawei.webview" && provider.versionName?.startsWith("114.") == true) {
+            PlayerRotation.ANIMATED
+        } else PlayerRotation.SYSTEM
+    }
+    private val rotatePlayerInPage get() = playerRotation != PlayerRotation.SYSTEM
+    private var reverseLandscape = false
+    private val playerSensor by lazy {
+        object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (!webFullscreen || webFullscreenLocked || customView != null) return
+                when (orientation) {
+                    in 60..120 -> setReverseLandscape(true)
+                    in 240..300 -> setReverseLandscape(false)
+                }
+            }
+        }
+    }
     private var lastInsetsCss: String = ""
     private var backInvokedCallback: Any? = null
     private var backInFlight: Boolean = false
@@ -87,6 +117,8 @@ class MainActivity : Activity() {
             updater = updater,
             onInstallApk = { apk -> requestInstallApkSync(apk) },
             context = applicationContext,
+            rotatePlayerInPage = rotatePlayerInPage,
+            animatePlayerRotation = playerRotation == PlayerRotation.ANIMATED,
         )
         val dlna = Dlna()
         server.casting = MobileCasting({ discoverReceivers(dlna) }, dlna, server::prepareCast)
@@ -107,20 +139,24 @@ class MainActivity : Activity() {
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
             )
             val density = resources.displayMetrics.density.coerceAtLeast(1f)
-            val top = bars.top / density
-            val bottom = bars.bottom / density
-            val left = bars.left / density
-            val right = bars.right / density
+            val top = (if (reverseLandscape) bars.bottom else bars.top) / density
+            val bottom = (if (reverseLandscape) bars.top else bars.bottom) / density
+            val left = (if (reverseLandscape) bars.right else bars.left) / density
+            val right = (if (reverseLandscape) bars.left else bars.right) / density
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom / density
+            val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             val insetsCss = String.format(
                 Locale.US,
-                "if(document.documentElement){" +
+                "(function(apply){" +
+                    "if(window.__pandaApplyInsets)window.__pandaApplyInsets($landscape,apply);" +
+                    "else apply();" +
+                    "})(function(){if(document.documentElement){" +
                     "document.documentElement.style.setProperty('--android-sat','%.1fpx');" +
                     "document.documentElement.style.setProperty('--android-sab','%.1fpx');" +
                     "document.documentElement.style.setProperty('--android-sal','%.1fpx');" +
                     "document.documentElement.style.setProperty('--android-sar','%.1fpx');" +
                     "document.documentElement.style.setProperty('--android-ime','%.1fpx');" +
-                    "}",
+                    "}})",
                 top,
                 bottom,
                 left,
@@ -238,6 +274,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        if (rotatePlayerInPage && webFullscreen) playerSensor.disable()
         super.onPause()
         keepWebMediaAlive()
     }
@@ -323,6 +360,7 @@ class MainActivity : Activity() {
             webView.keepMediaAlive = false
         }
         sendBackgroundAudioControl("foreground")
+        if (rotatePlayerInPage && webFullscreen && !webFullscreenLocked && customView == null) playerSensor.enable()
         val pending = pendingInstallApk
         val updater = mobileUpdater
         if (pending != null && updater != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
@@ -354,6 +392,7 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (webFullscreenLocked && !rotatePlayerInPage) updateFullscreenOrientation(newConfig.orientation)
         if (webFullscreen || customView != null) hideSystemBars()
     }
 
@@ -405,7 +444,25 @@ class MainActivity : Activity() {
         backInFlight = true
         try {
             webView.evaluateJavascript(
-                "(function(){try{if(typeof window.__pandaHandleBack==='function'){var r=window.__pandaHandleBack();if(r==='handled'||r==='back'||r==='exit')return r;}var h=location.hash||'';if(h&&h!=='#/'&&h!=='#'){history.back();return 'back';}return 'exit';}catch(e){return 'exit';}})()",
+                """
+                (function() {
+                    try {
+                        var result = null;
+                        if (typeof window.__pandaHandleBack === 'function') {
+                            result = window.__pandaHandleBack();
+                            if (result === 'handled') return result;
+                        }
+                        if ($webFullscreenLocked) return 'handled';
+                        if (result === 'back' || result === 'exit') return result;
+                        var hash = location.hash;
+                        if (hash && hash !== '#/' && hash !== '#') {
+                            history.back();
+                            return 'back';
+                        }
+                    } catch (e) {}
+                    return 'exit';
+                })()
+                """.trimIndent(),
             ) { result ->
                 backInFlight = false
                 if (isFinishing || isDestroyed) return@evaluateJavascript
@@ -422,6 +479,7 @@ class MainActivity : Activity() {
     }
 
     private fun confirmBackExit() {
+        if (webFullscreenLocked) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastBackExitPromptMs <= BACK_EXIT_WINDOW_MS) {
             exitToast?.cancel()
@@ -470,7 +528,11 @@ class MainActivity : Activity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (isPhone()) {
             window.attributes = window.attributes.apply {
-                rotationAnimation = WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT
+                rotationAnimation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    WindowManager.LayoutParams.ROTATION_ANIMATION_SEAMLESS
+                } else {
+                    WindowManager.LayoutParams.ROTATION_ANIMATION_JUMPCUT
+                }
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -587,6 +649,12 @@ class MainActivity : Activity() {
 
     private fun handleNativeAction(action: NativeAction) {
         when (action.name) {
+            "history-transfer" -> {
+                val id = action.payload.get("id")?.asString ?: return
+                if (id.matches(Regex("[0-9a-f-]{36}"))) {
+                    evaluateJavascript("window.__pandaHistory && window.__pandaHistory('$id')", null)
+                }
+            }
             "cloud-login" -> {
                 val provider = app.panda.tv.tvbox.CloudDriveProvider.fromId(action.payload.get("provider")?.asString) ?: return
                 cloudLoginDialog?.dismiss()
@@ -596,6 +664,7 @@ class MainActivity : Activity() {
             }
             "fullscreen" -> {
                 webFullscreen = action.payload.get("enabled")?.asBoolean ?: false
+                webFullscreenLocked = webFullscreen && action.payload.get("locked")?.asBoolean == true
                 updateFullscreenMode()
             }
             "open-url" -> {
@@ -663,21 +732,48 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun updateFullscreenOrientation(orientation: Int) {
+        // The lock can arrive while the phone still shows the CSS-rotated portrait view.
+        val target = if (webFullscreenLocked && orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        if (requestedOrientation != target) requestedOrientation = target
+    }
+
+    private fun setReverseLandscape(reverse: Boolean) {
+        if (reverseLandscape == reverse) return
+        reverseLandscape = reverse
+        // Keep logical touch coordinates and cutout insets in the same space.
+        webView.rotation = if (reverse) 180f else 0f
+        rootLayout.requestApplyInsets()
+    }
+
     private fun updateFullscreenMode() {
-        // WebView and system gestures must use the same axes throughout fullscreen playback.
         val enabled = webFullscreen || customView != null
         val previousOrientation = orientationBeforeFullscreen
+        val local = rotatePlayerInPage && webFullscreen && customView == null
+        if (rotatePlayerInPage) {
+            if (local && !webFullscreenLocked) playerSensor.enable() else playerSensor.disable()
+            if (!local) setReverseLandscape(false)
+        }
+        if (enabled) {
+            if (previousOrientation == null) orientationBeforeFullscreen = requestedOrientation
+            if (!local) updateFullscreenOrientation(resources.configuration.orientation)
+            else if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+        }
         if (enabled == (previousOrientation != null)) return
 
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         if (enabled) {
-            orientationBeforeFullscreen = requestedOrientation
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
             hideSystemBars(controller)
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else if (previousOrientation != null) {
             orientationBeforeFullscreen = null
-            requestedOrientation = previousOrientation
+            if (requestedOrientation != previousOrientation) requestedOrientation = previousOrientation
             controller.show(WindowInsetsCompat.Type.systemBars())
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }

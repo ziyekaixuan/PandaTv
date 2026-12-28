@@ -1,6 +1,6 @@
 import { md5, rgbToInt, timeToSeconds } from '../codec'
 import { danmuGetJson, runPool } from '../http'
-import { extractEpisodeNumberFromTitle } from '../matcher'
+import { extractEpisodeNumberFromTitle, varietyEpisodeTitle } from '../matcher'
 import { segmentIndices, type DanmuRange } from '../segments'
 import {
   PLATFORM_LABELS,
@@ -169,7 +169,9 @@ export async function getMangoEpisodes(candidate: DanmuCandidate, signal?: Abort
     for (const ep of all) {
       const vid = ep.video_id ? String(ep.video_id) : ''
       if (!vid || seen.has(vid) || ep.isnew === '2') continue
-      const fullTitle = `${ep.t2 ?? ''} ${ep.t1 ?? ''}`.trim()
+      const fullTitle = candidate.type === '综艺'
+        ? varietyEpisodeTitle(ep.t2, ep.t1, ep.t3)
+        : `${ep.t2 ?? ''} ${ep.t1 ?? ''}`.trim()
       if (MANGO_BLACKLIST.test(fullTitle)) continue
       seen.add(vid)
       filtered.push({

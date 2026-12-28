@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Switch } from '@base-ui/react/switch'
 import type { ChannelFilters, ChannelQuery, ChannelSort, HistoryEntry, HomeFeed, MediaItem, MediaType, Page, RankBoard, Settings } from '../contract/types'
 import { DEFAULT_DANMU, QUALITIES, SPEEDS } from '../contract/constants'
@@ -7,7 +7,6 @@ import { fmt, t } from '../contract/copy'
 import logo from './brand/logo-mark.svg?url'
 import type { Detail, SearchResults } from '../shared/api'
 import { extra } from '../copy.extra'
-import { useFullscreenLayout } from './fullscreen-layout'
 import { Cast, ContinueCard, dataAttr, EmptyState, EpisodeCells, EpisodeRangeBar, ErrorState, FavoriteButton, HistoryRemoveButton, Icon, IconButton, MediaCard, MediaImage, MetaRow, PosterBox, SelectMenu, Shelf, SkeletonCard, SkeletonGrid, Spinner, Tabs } from './components'
 import { EpisodePicker, EpisodePreview } from './MobileEpisodes'
 import { MobilePlayerPicker } from './MobilePlayerPicker'
@@ -16,7 +15,7 @@ import { back, dismissBackLayer, go, useBackHandler, useRoute } from './router'
 import { playbackPreferences } from './playback-preferences'
 import { pageMemory, pageMemoryKey } from './page-memory'
 import { usePagedLibrary } from './library'
-import { isMobilePlatform, useDeviceLayout, type FormFactor } from './device'
+import { isMobilePlatform, type FormFactor } from './device'
 import { RouteSettings } from './RouteSettings'
 import { AboutNotices } from './AboutNotices'
 
@@ -27,7 +26,7 @@ const DWELL_MS = 1200
 
 export const mediaTypes: MediaType[] = ['tv', 'movie', 'variety', 'anime', 'doc']
 
-function Hero({ items, phone = false, sideBoard }: { items: MediaItem[]; phone?: boolean; sideBoard?: RankBoard }) {
+const Hero = memo(function Hero({ items, phone = false, sideBoard }: { items: MediaItem[]; phone?: boolean; sideBoard?: RankBoard }) {
   const [selectedId, setSelectedId] = useState<string>()
   const [paused, setPaused] = useState(false)
   const touchStart = useRef<{ x: number; y: number } | null>(null)
@@ -124,7 +123,7 @@ function Hero({ items, phone = false, sideBoard }: { items: MediaItem[]; phone?:
       <MediaImage src={entry.backdrop ?? entry.poster} eager /><i className="hero__timer" onAnimationEnd={event => { if (index === i && !paused && event.animationName === 'hero-timer') setSelectedId(items[(i + 1) % items.length].id) }} />
     </button>)}</div>}
   </section>
-}
+})
 
 function PhoneRankBoards({ boards }: { boards: Array<{ title: string; more?: string; items: MediaItem[] }> }) {
   const [selected, setSelected] = useState(boards[0]?.title ?? '')
@@ -156,21 +155,48 @@ function PhoneRankBoards({ boards }: { boards: Array<{ title: string; more?: str
 }
 
 function ContinueShelf({ history }: { history: HistoryEntry[] }) {
-  const entries = continuing(history).slice(0, 14)
+  const entries = continuing(history).filter(entry => !entry.catalogue?.hideFromRecommendations).slice(0, 14)
   const ids = entries.map(entry => entry.id).join(',')
   const result = useRemote(() => entries.length ? window.panda.data.byIds(entries.map(entry => entry.id)) : Promise.resolve([] as MediaItem[]), [ids])
   if (!history.length) return null
   if (result.error) return <section className="section"><ErrorState error={result.error} retry={result.reload} /></section>
   if (result.loading) return <Shelf title={t.home.continue} wide more="/me/history">{Array.from({ length: 5 }, (_, i) => <SkeletonCard key={i} wide />)}</Shelf>
-  const byId = new Map(result.data?.map(item => [item.id, item]))
+  const byId = new Map(result.data?.filter(item => !item.hideFromRecommendations).map(item => [item.id, item]))
   const visible = entries.filter(entry => byId.has(entry.id))
   if (!visible.length) return null
   return <Shelf title={t.home.continue} wide more="/me/history">{visible.map(entry => <ContinueCard item={byId.get(entry.id)!} history={entry} key={entry.id} />)}</Shelf>
 }
 
-export const HomePage = memo(function HomePage() {
+// Paint the first phone viewport before mounting offscreen rows. A saved
+// scroll or focus target needs the full layout on the first render.
+function usePhoneBatch(count: number, batch: number, pageKey?: string) {
+  const [limit, setLimit] = useState(() => {
+    if (!batch) return Infinity
+    const saved = pageKey ? pageMemory.get(pageKey) : undefined
+    return saved?.top || saved?.href ? Infinity : batch
+  })
+  const pending = batch > 0 && limit < count
+  useEffect(() => {
+    if (!pending) return
+    let cancelled = false
+    const reveal = () => {
+      if (cancelled) return
+      startTransition(() => setLimit(previous => Math.min(count, previous + batch)))
+    }
+    // Keep the first batch on screen for one paint. WebKit may run
+    // requestIdleCallback before the first animation frame, which collapses
+    // the staged render into one commit.
+    const frame = window.requestAnimationFrame(reveal)
+    return () => {
+      cancelled = true
+      window.cancelAnimationFrame(frame)
+    }
+  }, [pending, limit, count, batch])
+  return pending ? limit : count
+}
+
+export const HomePage = memo(function HomePage({ formFactor }: { formFactor: FormFactor }) {
   const result = useRemote(() => window.panda.data.home(), [])
-  const formFactor = useDeviceLayout(window.panda?.app.platform ?? 'win32')
   const isPhone = formFactor === 'phone'
   const mobile = formFactor !== 'desktop'
   // Only reserve a board for the carousel while the sidebar is visible.
@@ -192,6 +218,7 @@ export const HomePage = memo(function HomePage() {
   // The featured titles keep their place (and the slide being shown) while shelves arrive below.
   const feed = newer ?? result.data
   const hero = feed?.hero ?? []
+  const shelfCount = usePhoneBatch(feed?.shelves.length ?? 0, isPhone ? 2 : 0, '/')
   if (result.error) return <main className="page"><ErrorState error={result.error} retry={result.reload} /></main>
   if (!result.data) return <main className={`page${mobile ? '' : ' page--bleed'}`} aria-busy="true"><div className={mobile ? 'm-hero skel' : 'hero skel'} /><section className="section"><SkeletonGrid count={isPhone ? 6 : 7} /></section></main>
   const data = newer ?? result.data
@@ -212,7 +239,7 @@ export const HomePage = memo(function HomePage() {
     : undefined
   return <main className={`page${!mobile && data.hero.length ? ' page--bleed' : ''}`}>
     <Hero items={hero} phone={mobile} sideBoard={sideBoard} />
-    {data.shelves.map(shelf => {
+    {data.shelves.slice(0, shelfCount).map(shelf => {
       if (shelf.kind === 'continue') return <ContinueShelf key={shelf.id} history={continuing(state.history)} />
       if (shelf.kind === 'rank') {
         if (isPhone) return <PhoneRankBoards key={shelf.id} boards={shelf.boards} />
@@ -232,6 +259,21 @@ export const HomePage = memo(function HomePage() {
   </main>
 })
 
+function revealFilter(row: HTMLElement) {
+  const active = row.querySelector<HTMLElement>('[aria-pressed="true"]')
+  if (!active) return
+  if (row.parentElement?.hasAttribute('data-expanded')) {
+    row.scrollTop = active.offsetTop - (row.clientHeight - active.offsetHeight) / 2
+  } else if (active === row.firstElementChild) {
+    row.scrollLeft = 0
+  } else {
+    const width = row.clientWidth
+    if (active.offsetLeft < row.scrollLeft || active.offsetLeft + active.offsetWidth > row.scrollLeft + width) {
+      row.scrollLeft = active.offsetLeft - (width - active.offsetWidth) / 2
+    }
+  }
+}
+
 function FilterRow({ name, values, selected, onChange, formFactor }: {
   name: 'genre' | 'region' | 'year'; values: string[]; selected?: string; onChange: (value: string) => void; formFactor: FormFactor
 }) {
@@ -239,28 +281,14 @@ function FilterRow({ name, values, selected, onChange, formFactor }: {
   const chips = useRef<HTMLDivElement>(null)
   const tablet = formFactor === 'tablet'
   const limit = name === 'region' ? 9 : 12
-  const shown = formFactor === 'desktop' && !expanded ? values.slice(0, limit) : values
+  // Some channels have over 100 horizontally scrolling choices. Keep the
+  // selected button in its final position when opening a filtered link.
+  const count = usePhoneBatch(values.length, formFactor === 'phone' ? Math.max(12, values.indexOf(selected ?? '') + 1) : 0)
+  const shown = formFactor === 'desktop' && !expanded ? values.slice(0, limit)
+    : count < values.length ? values.slice(0, count) : values
   const visible = selected && !shown.includes(selected) ? [...shown, selected] : shown
   useLayoutEffect(() => {
-    const row = chips.current
-    if (!tablet || !row) return
-    const reveal = () => {
-      // Use whole columns in both layouts, including after a split-view resize.
-      if (!row.clientWidth) return
-      const columns = Math.max(1, Math.floor(row.clientWidth / 78))
-      row.style.setProperty('--filter-columns', String(columns))
-      const active = row.querySelector<HTMLElement>('[aria-pressed="true"]')
-      if (!active) return
-      if (expanded) {
-        row.scrollTop = active.offsetTop - (row.clientHeight - active.offsetHeight) / 2
-      } else if (active.offsetLeft < row.scrollLeft || active.offsetLeft + active.offsetWidth > row.scrollLeft + row.clientWidth) {
-        row.scrollLeft = active.offsetLeft - (row.clientWidth - active.offsetWidth) / 2
-      }
-    }
-    reveal()
-    const observer = new ResizeObserver(reveal)
-    observer.observe(row)
-    return () => observer.disconnect()
+    if (tablet && chips.current) revealFilter(chips.current)
   }, [tablet, selected, expanded])
   const expandLabel = expanded ? t.action.collapse : t.action.expand
   const expand = (tablet || (formFactor === 'desktop' && values.length > limit)) && <button type="button" className="text-btn filters__expand"
@@ -287,9 +315,6 @@ const channelSorts = [
 function FilterRows({ filters, query, onChange, formFactor }: {
   filters: ChannelFilters; query: ChannelQuery; onChange: (patch: Partial<ChannelQuery>) => void; formFactor: FormFactor
 }) {
-  const [collapsed, setCollapsed] = useState(false)
-  const tablet = formFactor === 'tablet'
-  const hasFilters = Boolean(query.genre || query.region || query.year)
   const rows = <div className="filters">
     {formFactor === 'phone' && <div className="filters__row filters__row--sort" role="group" aria-label={t.channel.sortHot}>
       <div className="filters__chips">
@@ -302,10 +327,39 @@ function FilterRows({ filters, query, onChange, formFactor }: {
     {filters.regions.length > 1 && <FilterRow name="region" values={filters.regions} selected={query.region} onChange={region => onChange({ region })} formFactor={formFactor} />}
     <FilterRow name="year" values={filters.years} selected={query.year} onChange={year => onChange({ year })} formFactor={formFactor} />
   </div>
-  if (!tablet) return rows
+  if (formFactor !== 'tablet') return rows
+  return <TabletFilterPanel query={query} onChange={onChange}>{rows}</TabletFilterPanel>
+}
+
+// Toggling the panel reuses the mounted chip rows and their horizontal scroll positions.
+function TabletFilterPanel({ children, query, onChange }: {
+  children: ReactNode; query: ChannelQuery; onChange: (patch: Partial<ChannelQuery>) => void
+}) {
+  const [collapsed, setCollapsed] = useState(false)
+  const panel = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const root = panel.current!
+    // The label and expand button have fixed widths in every row. Compute one
+    // column count for the panel before reading any post-resize chip positions.
+    const first = root.querySelector<HTMLElement>('.filters__chips')!
+    let previousWidth = 0
+    const resize = () => {
+      const width = first.clientWidth
+      if (!width || width === previousWidth) return
+      previousWidth = width
+      const columns = String(Math.max(1, Math.floor(width / 78)))
+      if (root.style.getPropertyValue('--filter-columns') !== columns) root.style.setProperty('--filter-columns', columns)
+      root.querySelectorAll<HTMLElement>('.filters__chips').forEach(revealFilter)
+    }
+    resize()
+    const observer = new ResizeObserver(resize)
+    observer.observe(first)
+    return () => observer.disconnect()
+  }, [])
+  const hasFilters = Boolean(query.genre || query.region || query.year)
   return <>
-    <div className="filters__panel" data-collapsed={dataAttr(collapsed)} inert={collapsed} aria-hidden={collapsed}>
-      <div>{rows}</div>
+    <div ref={panel} className="filters__panel" data-collapsed={dataAttr(collapsed)} inert={collapsed} aria-hidden={collapsed}>
+      <div>{children}</div>
     </div>
     <div className="filters__toolbar">
       <Tabs variant="plain" value={query.sort} items={channelSorts} onChange={value => onChange({ sort: value as ChannelSort })} />
@@ -318,7 +372,7 @@ function FilterRows({ filters, query, onChange, formFactor }: {
 }
 
 /** A poster grid that asks for its next page as the end of the list comes into view. */
-function PagedGrid({ load, cacheKey, empty }: { load: (cursor?: string) => Promise<Page<MediaItem>>; cacheKey: string; empty?: ReactNode }) {
+function PagedGrid({ load, cacheKey, empty, phone = false }: { load: (cursor?: string) => Promise<Page<MediaItem>>; cacheKey: string; empty?: ReactNode; phone?: boolean }) {
   const [pages, setPages] = useState<Page<MediaItem>[]>(() => pageMemory.get(cacheKey)?.pages ?? [])
   const [loading, setLoading] = useState(() => !pageMemory.get(cacheKey)?.pages)
   const [error, setError] = useState<unknown>(null)
@@ -355,26 +409,30 @@ function PagedGrid({ load, cacheKey, empty }: { load: (cursor?: string) => Promi
     } catch (error) { if (at === epoch.current) setMoreError(error) }
     finally { if (at === epoch.current) { busy.current = false; setMoreLoading(false) } }
   }, [next, load, loading, cacheKey])
+  const items = useMemo(() => {
+    const seen = new Set<string>()
+    return pages.flatMap(page => page.items).filter(item => { if (seen.has(item.id)) return false; seen.add(item.id); return true })
+  }, [pages])
+  const visible = usePhoneBatch(items.length, phone ? 9 : 0, cacheKey)
+  const complete = visible === items.length
   useEffect(() => {
-    if (!next || moreError || moreLoading || !sentinel.current) return
+    if (!complete || !next || moreError || moreLoading || !sentinel.current) return
     const observer = new IntersectionObserver(entries => { if (entries.some(entry => entry.isIntersecting ?? entry.intersectionRatio > 0)) void loadMore() }, { rootMargin: '300px' })
     observer.observe(sentinel.current)
     return () => observer.disconnect()
-  }, [next, moreError, moreLoading, loadMore])
-  if (loading) return <SkeletonGrid />
+  }, [complete, next, moreError, moreLoading, loadMore])
+  if (loading) return <SkeletonGrid count={phone ? 9 : undefined} />
   if (error) return <ErrorState error={error} retry={() => { pageMemory.reset(cacheKey); setRevision(value => value + 1) }} />
-  const seen = new Set<string>()
-  const items = pages.flatMap(page => page.items).filter(item => { if (seen.has(item.id)) return false; seen.add(item.id); return true })
   if (!items.length && !next) return <EmptyState text={t.channel.empty}>{empty}</EmptyState>
-  return <div className="fade-in"><div className="grid grid--poster">{items.map(item => <MediaCard item={item} key={item.id} />)}</div>
-    {moreError ? <ErrorState error={moreError} retry={() => void loadMore()} /> : next ? <div ref={sentinel}><Spinner /></div> : <p className="list-end">{t.channel.end}</p>}
+  return <div className="fade-in"><div className="grid grid--poster">{items.slice(0, visible).map(item => <MediaCard item={item} key={item.id} />)}</div>
+    {complete && (moreError ? <ErrorState error={moreError} retry={() => void loadMore()} /> : next ? <div ref={sentinel}><Spinner /></div> : <p className="list-end">{t.channel.end}</p>)}
   </div>
 }
 
-function ChannelResults({ type, query, cacheKey }: { type: MediaType; query: ChannelQuery; cacheKey: string }) {
+function ChannelResults({ type, query, cacheKey, phone }: { type: MediaType; query: ChannelQuery; cacheKey: string; phone: boolean }) {
   const queryKey = JSON.stringify(query)
   const load = useCallback((cursor?: string) => window.panda.data.channel(type, query, cursor), [type, queryKey])
-  return <PagedGrid key={cacheKey} cacheKey={cacheKey} load={load} empty={<button className="btn" onClick={() => go(`/channel/${type}`, { replace: true })}>{t.action.clearFilters}</button>} />
+  return <PagedGrid key={cacheKey} cacheKey={cacheKey} load={load} phone={phone} empty={<button className="btn" onClick={() => go(`/channel/${type}`, { replace: true })}>{t.action.clearFilters}</button>} />
 }
 
 function readChannelQuery(params: URLSearchParams): ChannelQuery {
@@ -391,17 +449,11 @@ function channelQuerySearch(query: ChannelQuery) {
   return new URLSearchParams(Object.entries(query).filter(([key, value]) => Boolean(value) && !(key === 'sort' && value === 'hot')) as [string, string][]).toString()
 }
 
-export function ChannelPage({ type, params }: { type: MediaType; params: URLSearchParams }) {
+export const ChannelPage = memo(function ChannelPage({ type, params, formFactor }: { type: MediaType; params: string; formFactor: FormFactor }) {
   const result = useRemote(() => window.panda.data.filters(type), [type])
-  const formFactor = useDeviceLayout(window.panda?.app.platform ?? 'win32')
-  const paramsKey = params.toString()
-  const [query, setQuery] = useState<ChannelQuery>(() => readChannelQuery(params))
-  useEffect(() => {
-    setQuery(readChannelQuery(new URLSearchParams(paramsKey)))
-  }, [paramsKey, type])
+  const query = readChannelQuery(new URLSearchParams(params))
   const change = (patch: Partial<ChannelQuery>) => {
     const next = { ...query, ...patch }
-    setQuery(next)
     const search = channelQuerySearch(next)
     go(`/channel/${type}${search ? `?${search}` : ''}`, { replace: true })
   }
@@ -411,9 +463,9 @@ export function ChannelPage({ type, params }: { type: MediaType; params: URLSear
       <h1 className="page__title">{t.nav[type]}</h1>
       <div className="page__tools"><Tabs variant="plain" value={query.sort} items={channelSorts} onChange={value => change({ sort: value as ChannelSort })} /></div>
     </header>}
-    {result.error ? <ErrorState error={result.error} retry={result.reload} /> : result.data ? <><FilterRows filters={result.data} query={query} onChange={change} formFactor={formFactor} /><ChannelResults type={type} query={query} cacheKey={cacheKey} /></> : <SkeletonGrid />}
+    {result.error ? <ErrorState error={result.error} retry={result.reload} /> : result.data ? <><FilterRows filters={result.data} query={query} onChange={change} formFactor={formFactor} /><ChannelResults type={type} query={query} cacheKey={cacheKey} phone={formFactor === 'phone'} /></> : <SkeletonGrid count={formFactor === 'phone' ? 9 : undefined} />}
   </main>
-}
+})
 
 function Synopsis({ text, mobileItem }: { text: string; mobileItem?: Detail }) {
   const ref = useRef<HTMLParagraphElement>(null)
@@ -490,46 +542,61 @@ function EpisodeSection({ item, current }: { item: MediaItem; current?: number }
   </section>
 }
 
-export function MobileWatchPage({ id, initialEpisode, initialKey, startFullscreen }: { id: string; initialEpisode: number; initialKey?: string; startFullscreen: boolean }) {
-  const [fullscreen, setFullscreen] = useState(startFullscreen)
-  const fullscreenView = useFullscreenLayout(fullscreen)
+export function MobileWatchPage({ id, initialEpisode, initialKey, tablet, startFullscreen, fullscreen, fullscreenView }: {
+  id: string; initialEpisode: number; initialKey?: string; tablet: boolean; startFullscreen: boolean; fullscreen: boolean; fullscreenView: boolean
+}) {
   const [episodesOpen, setEpisodesOpen] = useState(false)
-  const episodesButton = useRef<HTMLButtonElement>(null)
-  const formFactor = useDeviceLayout(window.panda.app.platform)
   const [selected, setSelected] = useState<{ episode: number; key?: string; manual?: boolean }>(() => ({ episode: initialEpisode, key: initialKey }))
   const [currentEpisode, setCurrentEpisode] = useState<number | undefined>(initialEpisode || undefined)
   const result = useRemote(() => window.panda.data.subject(id), [id])
   const enriched = useRemote(() => window.panda.data.detail(id), [id])
-  const related = useRemote(() => window.panda.data.related(id), [id])
-  const availability = useCatalogueQuery(id, retry => window.panda.data.availability(id, undefined, undefined, retry))
-  const { state } = useUser()
+  const artwork = result.data && (enriched.data ?? result.data)
+  useEffect(() => { if (artwork) pageMemory.updateRecommendations([artwork]) }, [artwork])
+  const rotatePlayer = window.panda.window.rotatePlayerInPage
+  const stage = useRef<HTMLDivElement>(null)
+  const previousView = useRef(fullscreenView)
+  useLayoutEffect(() => {
+    if (previousView.current === fullscreenView) return
+    previousView.current = fullscreenView
+    const element = stage.current
+    if (!element || !rotatePlayer) return
+    // Don't measure danmu while the player is between coordinate systems.
+    element.dataset.turn = fullscreenView ? 'enter' : 'exit'
+    if (window.panda.window.animatePlayerRotation && matchMedia('(orientation: portrait) and (prefers-reduced-motion: no-preference)').matches) {
+      const finish = () => { delete element.dataset.turn }
+      const ended = (event: AnimationEvent) => {
+        if (event.animationName === 'player-expand' || event.animationName === 'player-collapse') finish()
+      }
+      element.addEventListener('animationend', ended)
+      const timeout = window.setTimeout(finish, 320)
+      return () => {
+        element.removeEventListener('animationend', ended)
+        clearTimeout(timeout)
+        finish()
+      }
+    }
+    const frame = requestAnimationFrame(() => { delete element.dataset.turn })
+    return () => {
+      cancelAnimationFrame(frame)
+      delete element.dataset.turn
+    }
+  }, [fullscreenView, rotatePlayer])
   const notify = useNotify()
-  const history = state.history.find(entry => entry.id === id)
   const exitFullscreen = useCallback(() => {
     void window.panda.window.fullscreen(false).catch(error => notify(errorText(error)))
   }, [notify])
 
   useEffect(() => {
-    const unsubscribe = window.panda.window.subscribe(value => setFullscreen(value.fullscreen))
     if (startFullscreen) {
       void window.panda.window.fullscreen(true).catch(error => notify(errorText(error)))
-    } else {
-      void window.panda.window.getState().then(value => setFullscreen(value.fullscreen), () => {})
     }
     return () => {
-      unsubscribe()
       void window.panda.window.fullscreen(false).catch(() => {})
     }
   }, [startFullscreen, notify])
 
   useBackHandler(fullscreen, exitFullscreen)
   useLayoutEffect(() => { if (fullscreen) setEpisodesOpen(false) }, [fullscreen])
-
-  const closeEpisodes = useCallback(() => {
-    setEpisodesOpen(false)
-    requestAnimationFrame(() => episodesButton.current?.focus({ preventScroll: true }))
-  }, [])
-  useBackHandler(episodesOpen && !fullscreen, closeEpisodes)
 
   useEffect(() => {
     if (initialEpisode > 0) {
@@ -544,20 +611,16 @@ export function MobileWatchPage({ id, initialEpisode, initialKey, startFullscree
     setCurrentEpisode(episode || undefined)
   }, [])
 
-  const item: Detail | undefined = result.data ? { ...(enriched.data ?? result.data), ...availability.data,
-    ...(result.data.type === 'variety' ? { unit: '期' as const } : {}) } : undefined
-  const showEpisodes = Boolean(episodesOpen && !fullscreen && item?.episodes)
-  const historyEpisode = history && (availability.data ? episodeToPlay(availability.data, history.episode, history.episodeKey) : history.episode)
-  const activeEpisode = currentEpisode ?? historyEpisode ?? 1
   const leaveLoading = () => {
     if (dismissBackLayer()) return
     if (fullscreen) exitFullscreen()
     else back('/')
   }
 
-  return <main className="mobile-watch" data-fullscreen={dataAttr(fullscreen)} data-fullscreen-view={dataAttr(fullscreenView)}>
-    <div className="mobile-watch__stage">
-      <MediaImage src={item?.backdrop ?? item?.poster} className="mobile-watch__ambient" />
+  return <main className="mobile-watch" data-fullscreen={dataAttr(fullscreen)} data-fullscreen-view={dataAttr(fullscreenView)}
+    data-rotate-player={dataAttr(rotatePlayer)} data-animate-rotation={dataAttr(window.panda.window.animatePlayerRotation)}>
+    <div className="mobile-watch__stage" ref={stage}>
+      <MediaImage src={artwork?.backdrop ?? artwork?.poster} className="mobile-watch__ambient" />
       <div className="mobile-watch__player">
         <Suspense fallback={<div className="player" data-embedded="" data-mini={dataAttr(!fullscreenView)} aria-busy="true" data-waiting="">
           <header className="player__top"><IconButton name="arrow-left" className="icon-btn--lg" label={fullscreen ? t.player.exitFullscreen : t.action.back} onClick={leaveLoading} /></header>
@@ -576,16 +639,52 @@ export function MobileWatchPage({ id, initialEpisode, initialKey, startFullscree
         </Suspense>
       </div>
     </div>
-    <div className="mobile-watch__info" inert={fullscreenView}>
+    <div className="mobile-watch__info" inert={fullscreen || fullscreenView}>
+      <MobileWatchInfo id={id} tablet={tablet} subject={result.data} detail={enriched.data}
+        subjectError={result.error ? <ErrorState error={result.error} retry={result.reload} /> : null}
+        detailError={enriched.error ? <ErrorState error={enriched.error} retry={enriched.reload} /> : null}
+        currentEpisode={currentEpisode} selectEpisode={selectEpisode}
+        episodesOpen={episodesOpen && !fullscreen} setEpisodesOpen={setEpisodesOpen} />
+    </div>
+  </main>
+}
+
+// Native rotation changes the stage twice. Keep the mounted details and their scroll position.
+const MobileWatchInfo = memo(function MobileWatchInfo({
+  id, tablet, subject, detail, subjectError, detailError, currentEpisode, selectEpisode, episodesOpen, setEpisodesOpen,
+}: {
+  id: string; tablet: boolean; subject?: MediaItem; detail?: Detail; subjectError: ReactNode; detailError: ReactNode
+  currentEpisode?: number; selectEpisode: (episode: number, key?: string) => void
+  episodesOpen: boolean; setEpisodesOpen: (value: boolean) => void
+}) {
+  const related = useRemote(() => window.panda.data.related(id), [id])
+  const availability = useCatalogueQuery(id, retry => window.panda.data.availability(id, undefined, undefined, retry))
+  const { state } = useUser()
+  const history = state.history.find(entry => entry.id === id)
+  // Opening the picker leaves the virtualized preview and its snap positions unchanged.
+  const item = useMemo<Detail | undefined>(() => subject ? { ...(detail ?? subject), ...availability.data,
+    ...(subject.type === 'variety' ? { unit: '期' as const } : {}) } : undefined, [subject, detail, availability.data])
+  const historyEpisode = history && (availability.data ? episodeToPlay(availability.data, history.episode, history.episodeKey) : history.episode)
+  const activeEpisode = currentEpisode ?? historyEpisode ?? 1
+  const showEpisodes = Boolean(episodesOpen && item?.episodes)
+  const episodesButton = useRef<HTMLButtonElement>(null)
+  const openEpisodes = useCallback(() => startTransition(() => setEpisodesOpen(true)), [setEpisodesOpen])
+  const closeEpisodes = useCallback(() => {
+    setEpisodesOpen(false)
+    requestAnimationFrame(() => episodesButton.current?.focus({ preventScroll: true }))
+  }, [setEpisodesOpen])
+  useBackHandler(episodesOpen, closeEpisodes)
+
+  return <>
     <div className="mobile-watch__body" inert={showEpisodes} aria-hidden={showEpisodes}>
-      {result.error ? <ErrorState error={result.error} retry={result.reload} /> : !item ? <div className="watch-head watch-head--loading" aria-busy="true">
+      {subjectError ? subjectError : !item ? <div className="watch-head watch-head--loading" aria-busy="true">
         <span className="skel skel--text" />
         <span className="skel skel--text skel--short" />
       </div> : <>
         <section className="watch-head">
           <div className="watch-head__row">
             <h1 className="watch-head__title">{item.title}</h1>
-            <FavoriteButton id={id} compact />
+            <FavoriteButton item={item} compact />
           </div>
           <MetaRow item={item} className="watch-head__meta" region max={4} completion />
           <Synopsis text={item.synopsis ?? ''} mobileItem={item} />
@@ -594,10 +693,10 @@ export function MobileWatchPage({ id, initialEpisode, initialKey, startFullscree
           ? <section className="section"><Spinner /></section>
           : availability.error && item.type !== 'movie'
             ? <section className="section"><ErrorState error={availability.error} retry={availability.reload} /></section>
-            : <EpisodePreview item={item} current={activeEpisode} onSelect={selectEpisode} tablet={formFactor === 'tablet'}
-              trigger={episodesButton} onOpen={() => setEpisodesOpen(true)} />}
+            : <EpisodePreview item={item} current={activeEpisode} onSelect={selectEpisode} tablet={tablet}
+              trigger={episodesButton} onOpen={openEpisodes} />}
         <Cast people={item.people?.length ? item.people : item.cast} />
-        {Boolean(enriched.error) && <section className="section"><ErrorState error={enriched.error} retry={enriched.reload} /></section>}
+        {detailError && <section className="section">{detailError}</section>}
         {related.error
           ? <section className="section"><ErrorState error={related.error} retry={related.reload} /></section>
           : related.data?.length
@@ -612,14 +711,15 @@ export function MobileWatchPage({ id, initialEpisode, initialKey, startFullscree
         title={<h2 className="section__title">{t.detail.episodes}</h2>}
         close={<button type="button" className="icon-btn" aria-label={t.action.close} onClick={closeEpisodes} autoFocus><Icon name="close" /></button>} />
     </section>}
-    </div>
-  </main>
-}
+  </>
+})
 
 export function DetailPage({ id }: { id: string }) {
   const [prepareAt] = useState(() => performance.now() + DWELL_MS)
   const result = useRemote(() => window.panda.data.subject(id), [id])
   const enriched = useRemote(() => window.panda.data.detail(id), [id])
+  const metadata = enriched.data ?? result.data
+  useEffect(() => { if (metadata) pageMemory.updateRecommendations([metadata]) }, [metadata])
   const related = useRemote(() => window.panda.data.related(id), [id])
   const availability = useCatalogueQuery(id, retry => window.panda.data.availability(id, undefined, undefined, retry))
   const { state } = useUser()
@@ -644,7 +744,7 @@ export function DetailPage({ id }: { id: string }) {
     <div className="detail__backdrop"><MediaImage src={item.backdrop ?? item.poster} className="detail__bg" eager ambient={!item.backdrop} /><div className="detail__shade" /></div>
     <div className="detail__head"><PosterBox item={item} className="detail__poster" /><div className="detail__info"><div className="detail__identity"><h1 className="detail__title">{item.title}</h1>
       {item.originalTitle && item.originalTitle !== item.title && <div className="detail__orig">{item.originalTitle}</div>}<MetaRow item={item} className="detail__meta" region max={3} completion /></div>
-      <div className="detail__body"><div className="detail__actions"><a className="btn btn--primary btn--lg" href={`#/play/${id}`}><Icon name="play" />{playLabel(item, history)}</a><FavoriteButton id={id} /></div>
+      <div className="detail__body"><div className="detail__actions"><a className="btn btn--primary btn--lg" href={`#/play/${id}`}><Icon name="play" />{playLabel(item, history)}</a><FavoriteButton item={item} /></div>
       {item.synopsis && <Synopsis text={item.synopsis} />}
       {(item.directors?.length || item.cast?.length) ? <dl className="credits">{item.directors?.length ? <div><dt>{t.detail.director}</dt><dd>{item.directors.join(' / ')}</dd></div> : null}{item.cast?.length ? <div><dt>{t.detail.starring}</dt><dd>{item.cast.map(person => person.name).join(' / ')}</dd></div> : null}</dl> : null}</div>
     </div></div>
@@ -712,14 +812,14 @@ export function PersonPage({ id }: { id: string }) {
   </header><PagedGrid load={load} cacheKey={`/person/${id}`} /></main>
 }
 
-export function SearchPage({ query }: { query: string }) {
-  const result = useRemote<SearchResults>(async () => {
+export function SearchPage({ query, formFactor }: { query: string; formFactor: FormFactor }) {
+  const result = useRemote<SearchResults>(async preview => {
     if (!query) return { items: [] }
     const { data } = window.panda
-    return data.searchResults ? data.searchResults(query) : { items: await data.search(query) }
+    return data.searchResults ? data.searchResults(query, preview) : { items: await data.search(query) }
   }, [query], true, query)
   const data = result.data
-  const formFactor = useDeviceLayout(window.panda?.app.platform ?? 'win32')
+  useEffect(() => { if (data) pageMemory.updateRecommendations(data.items) }, [data])
   const isPhone = formFactor === 'phone'
   const [selectedType, setType] = useState('')
   const { dispatch } = useUser()
@@ -759,11 +859,43 @@ export function SearchPage({ query }: { query: string }) {
       </section>
     })}
     {actors.length > 0 && best && <h2 className="actor-results__title">{extra.otherResults}</h2>}
-    {!best && actors.length ? null : !best ? result.loading ? <SkeletonGrid /> : result.error ? <ErrorState error={result.error} retry={result.reload} context={extra.searchIncomplete} /> : <EmptyState icon="search-x" text={t.search.empty} /> : <div className="fade-in" key={`${query}:${type}`}>
+    {!best && actors.length ? null : !best ? result.loading ? <SkeletonGrid count={isPhone ? 6 : undefined} /> : result.error ? <ErrorState error={result.error} retry={result.reload} context={extra.searchIncomplete} /> : <EmptyState icon="search-x" text={t.search.empty} /> : <div className="fade-in" key={`${query}:${type}`}>
       {exact && <div className="feature"><a className="poster feature__poster" href={`#/detail/${best.id}`} tabIndex={-1}><MediaImage src={best.poster} fallback={<span className="card__fallback">{best.title}</span>} /></a><div><h2 className="feature__title"><a href={`#/detail/${best.id}`} title={best.title}>{best.title}</a></h2><MetaRow item={best} className="feature__meta" region />{(best.synopsis || best.tagline) && <p className="feature__tagline">{best.synopsis || best.tagline}</p>}<div className="feature__actions"><a className="btn btn--primary" href={`#/play/${best.id}`}><Icon name="play" />{t.action.play}</a><a className="btn" href={`#/detail/${best.id}`}>{t.action.detail}</a></div></div></div>}
       {cards.length > 0 && <div className="grid grid--poster">{cards.map(item => <MediaCard key={item.id} item={item} />)}</div>}
     </div>}
   </main>
+}
+
+function HistorySync({ setting = false }: { setting?: boolean }) {
+  const { state, dispatch } = useUser()
+  const confirm = useConfirm()
+  const notify = useNotify()
+  const [busy, setBusy] = useState(false)
+  const enabled = !!state.settings.lanHistory
+  const sync = window.panda.syncHistory
+  if (!sync) return null
+  const run = async () => {
+    if (!enabled && !await confirm({
+      title: extra.historyEnable, description: extra.historyPrivacy, confirm: setting ? extra.historyAllow : extra.historyEnableNow,
+    })) return
+    setBusy(true)
+    try {
+      if (setting || !enabled) await dispatch({ type: 'settings', patch: { lanHistory: !enabled } })
+      if (setting) return
+      const { synced, failed } = await sync()
+      notify(synced ? fmt(failed ? extra.historyPartial : extra.historySuccess, { n: synced, failed })
+        : failed ? extra.historyError : extra.historyEmpty)
+    } catch { notify(extra.historyError) }
+    finally { setBusy(false) }
+  }
+  if (setting) return <div className="setrow">
+    <span className="setrow__label">{extra.historySharing}</span>
+    <button type="button" role="switch" className="switch" aria-label={extra.historySharing} aria-checked={enabled}
+      data-checked={dataAttr(enabled)} disabled={busy} onClick={() => void run()}><span className="switch__thumb" /></button>
+  </div>
+  return <button type="button" className="text-btn" disabled={busy} aria-busy={busy} onClick={() => void run()}>
+    {busy ? extra.historyBusy : extra.historySync}
+  </button>
 }
 
 export function LibraryPage({ historyTab }: { historyTab: boolean }) {
@@ -776,7 +908,8 @@ export function LibraryPage({ historyTab }: { historyTab: boolean }) {
     if (!await confirm({ title: t.me.clearHistoryTitle, confirm: t.action.clear, danger: true })) return
     try { await dispatch({ type: 'history:clear' }); notify(t.toast.cleared) } catch (error) { notify(errorText(error)) }
   }
-  return <main className="page"><h1 className="sr-only">{historyTab ? t.me.history : t.me.favorites}</h1><header className="page__head"><Tabs variant="title" value={historyTab ? 'history' : 'favorites'} items={[{ value: 'favorites', label: t.me.favorites }, { value: 'history', label: t.me.history }]} onChange={value => go(value === 'history' ? '/me/history' : '/me', { replace: true })} /><div className="page__tools">{historyTab && state.history.length > 0 && <button className="text-btn" onClick={() => void clear()}>{t.action.clear}</button>}</div></header>
+  return <main className="page"><h1 className="sr-only">{historyTab ? t.me.history : t.me.favorites}</h1><header className="page__head"><Tabs variant="title" value={historyTab ? 'history' : 'favorites'} items={[{ value: 'favorites', label: t.me.favorites }, { value: 'history', label: t.me.history }]} onChange={value => go(value === 'history' ? '/me/history' : '/me', { replace: true })} />
+    <div className="page__tools">{historyTab && <HistorySync />}{historyTab && state.history.length > 0 && <button className="text-btn" onClick={() => void clear()}>{t.action.clear}</button>}</div></header>
     <LibraryResults key={route.key} cacheKey={pageMemoryKey(route.path, route.query)} ids={ids} historyTab={historyTab} history={state.history} />
   </main>
 }
@@ -789,7 +922,7 @@ function LibraryResults({ ids, historyTab, history, cacheKey }: { ids: string[];
     try { await dispatch({ type: 'favorite:remove', id }); notify(t.toast.unfavorited) }
     catch (error) { notify(errorText(error)) }
   }
-  const result = usePagedLibrary(ids, cacheKey)
+  const result = usePagedLibrary(ids, cacheKey, history.filter(entry => entry.catalogue).map(entry => entry.id))
   const retryTarget = useRef<string | undefined>(undefined)
   const sentinel = useRef<HTMLDivElement>(null)
   const more = useRef(result.more)
@@ -962,6 +1095,7 @@ export const SettingsPage = memo(function SettingsPage({ tablet }: { tablet: boo
     <PlaybackSettings mobile={mobile} />
     <section className="setgroup">
       <h2 className="setgroup__label">{mobile && <Icon name="history" size="sm" />}{t.settings.data}</h2>
+      <HistorySync setting />
       <div className="setrow">
         <span className="setrow__label">{mobile ? extra.watchHistory : t.settings.clearHistory}</span>
         <button className="btn btn--sm" aria-label={mobile ? t.settings.clearHistory : undefined} onClick={() => void clear('history')}>{t.action.clear}</button>

@@ -552,7 +552,7 @@
   .app[data-mobile][data-form-factor='tablet'] .topbar .search,
   .app[data-mobile][data-form-factor='tablet'] .topbar .search:focus-within,
   .app[data-mobile][data-form-factor='tablet'] .topbar .search[data-open] {
-    width: clamp(158px, 28vw, 340px);
+    width: clamp(228px, 28vw, 340px);
   }
 
   .app[data-mobile][data-form-factor='tablet'] .topbar .search__panel {
@@ -666,16 +666,12 @@
     overscroll-behavior: contain;
     scale: none;
     translate: none;
-    transform: translateY(-6px);
-    transition:
-      opacity var(--dur-2) var(--ease-out),
-      transform var(--dur-2) var(--ease-out),
-      visibility 0s var(--dur-2);
+    /* Drop the overlay before painting a new results page underneath it. */
+    transition: none;
   }
 
   .app[data-mobile] .search__panel[data-open] {
-    transform: none;
-    transition-delay: 0s;
+    transition: opacity var(--dur-1) var(--ease-out);
   }
 
   .app[data-mobile] .search__head {
@@ -765,6 +761,11 @@
     background: var(--c-raised);
     border-radius: var(--r-full);
     box-shadow: inset 0 0 0 1px var(--c-line), 0 6px 20px rgb(0 0 0 / 0.22);
+  }
+
+  .app[data-mobile] .bottom-nav[data-search-hidden] {
+    opacity: 0;
+    pointer-events: none;
   }
 
   @supports ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
@@ -1378,7 +1379,7 @@
     isolation: isolate;
   }
 
-  .app[data-mobile] .card__media {
+  .app[data-mobile] .card__media:not(.skel) {
     box-shadow: var(--sh-1);
   }
 
@@ -1874,11 +1875,11 @@
     color: var(--c-accent);
   }
 
-  /* Tablet channels keep all three dimensions directly accessible. */
+  /* Changing grid height once per toggle avoids laying out every poster on each frame. */
   .app[data-mobile][data-form-factor='tablet'] .filters__panel {
     display: grid;
     grid-template-rows: 1fr;
-    transition: grid-template-rows var(--dur-3) var(--ease-out), opacity var(--dur-2);
+    transition: opacity var(--dur-1) var(--ease-out);
   }
 
   .app[data-mobile][data-form-factor='tablet'] .filters__panel > div {
@@ -1891,10 +1892,7 @@
     pointer-events: none;
     visibility: hidden;
     opacity: 0;
-    transition:
-      grid-template-rows var(--dur-3) var(--ease-out),
-      opacity var(--dur-1),
-      visibility 0s var(--dur-3);
+    transition: none;
   }
 
   .app[data-mobile][data-form-factor='tablet'] .filters {
@@ -2409,9 +2407,12 @@
     overflow: hidden;
   }
 
-  /* Keep the mounted details and their scroll position without laying out the
-     covered page during either half of the native fullscreen rotation. */
-  .app[data-mobile] .mobile-watch[data-fullscreen] .mobile-watch__info,
+  /* Don't blank the portrait page while Android is still turning the window.
+     Also block taps in older WebViews without inert support. */
+  .app[data-mobile] .mobile-watch[data-fullscreen] .mobile-watch__info {
+    pointer-events: none;
+  }
+
   .app[data-mobile] .mobile-watch[data-fullscreen-view] .mobile-watch__info {
     display: none;
   }
@@ -2611,8 +2612,13 @@
 
   .app[data-mobile] .watch-eps__count {
     overflow: hidden;
+    padding: 2px 7px;
+    border-radius: var(--r-full);
+    background: var(--c-fill);
+    font-variant-numeric: tabular-nums;
     font-size: var(--fs-12);
-    color: var(--c-text-3);
+    line-height: 1.4;
+    color: var(--c-text-2);
     text-overflow: ellipsis;
     white-space: nowrap;
   }
@@ -2691,7 +2697,7 @@
     flex-direction: column;
     padding: var(--sp-2) var(--sar) var(--sab) var(--sal);
     background: var(--c-surface);
-    animation: mobile-enter var(--dur-3) var(--ease-out);
+    animation: mobile-enter var(--dur-2) var(--ease-out);
   }
 
   .app[data-mobile][data-form-factor='tablet'] .episode-sheet {
@@ -2803,6 +2809,7 @@
   }
 
   .app[data-mobile] .watch-eps .ep {
+    box-shadow: inset 0 0 0 1px rgb(var(--paper-rgb) / 0.05);
     border-radius: var(--r-md);
     font-weight: var(--fw-medium);
     color: var(--c-text);
@@ -2816,6 +2823,7 @@
   .app[data-mobile] .watch-eps .ep[data-current] {
     color: var(--c-on-accent);
     background: var(--c-accent);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.25);
     font-weight: var(--fw-bold);
   }
 
@@ -2860,6 +2868,10 @@
      Go straight to the target player bounds instead of painting the landscape
      split view on entry or a portrait fullscreen player on exit. */
   @media (orientation: landscape) {
+    .app[data-mobile][data-form-factor='phone'] .mobile-watch[data-fullscreen] .mobile-watch__info {
+      display: none;
+    }
+
     .app[data-mobile][data-form-factor='phone'] .mobile-watch[data-fullscreen] .mobile-watch__stage {
       position: fixed;
       top: 0;
@@ -2878,15 +2890,44 @@
     }
   }
 
+  /* Keep the video and the scroller mounted. Older WebViews stall when
+     asked to continuously rotate a playing video, so switch axes once. */
   @media (orientation: portrait) {
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] {
+    .app[data-mobile][data-form-factor='phone'] .mobile-watch[data-rotate-player] .player__video {
+      will-change: transform;
+    }
+
+    .app[data-mobile][data-form-factor='phone'] .mobile-watch[data-rotate-player] .mobile-watch__info {
+      contain: strict;
+    }
+
+    /* The physical viewport stays portrait. Keep the episode list at its inline
+       size so Back doesn't rebuild the list or replay the header animation. */
+    .app[data-mobile][data-form-factor='phone'] .mobile-watch[data-rotate-player][data-fullscreen-view] .mobile-watch__info {
+      --sab: var(--native-bottom);
+      --sal: var(--native-left);
+      --sar: var(--native-right);
+      position: absolute;
+      display: block;
+      width: 100vw;
+      height: calc(100vh - 56.25vw - var(--native-top));
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    .app[data-mobile] .mobile-watch__stage[data-turn] .player__danmu {
+      visibility: hidden;
+    }
+
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen],
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-rotate-player][data-fullscreen] {
       position: fixed;
       top: 0;
       left: 0;
       width: 100vh;
       height: 100vw;
       overflow: hidden;
-      /* While waiting for native landscape, turn the app 90 degrees. Map the
+      /* Only the native rotation fallback turns the entire app. Map the
          physical top/bottom safe insets onto the rotated left/right edges. */
       --sat: 0px;
       --sab: 0px;
@@ -2904,7 +2945,7 @@
       padding: 0;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .mobile-watch__stage {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .mobile-watch__stage {
       position: absolute;
       inset: 0;
       width: 100%;
@@ -2913,63 +2954,67 @@
       border-radius: 0;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .mobile-watch__player {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .mobile-watch__player {
       width: 100%;
       height: 100%;
       max-height: none;
       aspect-ratio: auto;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player__video {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player__video {
       /* The visible horizontal swipe follows physical clientY after rotation. */
       touch-action: none;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .line-sheet__body {
+    /* The picker portal belongs to whichever container is rotated. */
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .line-sheet__body,
+    .app[data-mobile] .mobile-watch[data-rotate-player][data-fullscreen] .line-sheet__body {
       /* Chromium cannot pan a vertical scroller inside a CSS-rotated ancestor;
          MobilePlayerPicker maps the drag to a composited track transform. */
       overflow-y: hidden;
       touch-action: none;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .line-sheet__track {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .line-sheet__track,
+    .app[data-mobile] .mobile-watch[data-rotate-player][data-fullscreen] .line-sheet__track {
       contain: layout paint;
       will-change: transform;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .line-sheet__scrollbar {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .line-sheet__scrollbar,
+    .app[data-mobile] .mobile-watch[data-rotate-player][data-fullscreen] .line-sheet__scrollbar {
       display: block;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player[data-embedded]:not([data-mini]) .player__panel--dialog {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .player__panel--dialog {
       width: min(calc(clamp(296px, 42vh, 370px) + var(--sar)), 60vh);
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player[data-embedded]:not([data-mini]) .player__bottom {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .player__bottom {
       --play-width: 44px;
       --controls-start: max(var(--sp-4), var(--sal));
       --controls-end: max(var(--sp-4), var(--sar));
       padding-inline: var(--controls-start) var(--controls-end);
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player[data-embedded]:not([data-mini]) .player__bottom[data-has-next] {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .player__bottom[data-has-next] {
       --play-width: 88px;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player[data-embedded]:not([data-mini]) .seek {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .seek {
       height: 44px;
       margin-inline: calc(var(--play-width) + 68px) 68px;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player[data-embedded]:not([data-mini]) .seek__track {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .seek__track {
       top: 20px;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player[data-embedded]:not([data-mini]) .seek__thumb {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .seek__thumb {
       top: 15px;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player:not([data-mini]) .player__group:first-child {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player:not([data-mini]) .player__group:first-child {
       position: absolute;
       inset: 0 var(--controls-end) auto var(--controls-start);
       height: 44px;
@@ -2977,40 +3022,40 @@
       pointer-events: none;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player[data-embedded]:not([data-mini]) .player__bar .icon-btn {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .player__bar .icon-btn {
       width: 44px;
       height: 44px;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player:not([data-idle]):not([data-choosing-episode]) .player__group:first-child .icon-btn {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player:not([data-idle]):not([data-choosing-episode]) .player__group:first-child .icon-btn {
       pointer-events: auto;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player[data-embedded]:not([data-mini]) .player__time {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player[data-embedded]:not([data-mini]) .player__time {
       display: flex;
       flex: 1;
       justify-content: space-between;
       margin-inline: 6px;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player:not([data-mini]) .player__time-divider {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player:not([data-mini]) .player__time-divider {
       display: none;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player:not([data-mini]) .player__group:last-child {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player:not([data-mini]) .player__group:last-child {
       flex: 1;
       gap: 8px;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player:not([data-mini]) .player__danmu-wrap {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player:not([data-mini]) .player__danmu-wrap {
       margin-right: auto;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .player__episodes {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .player__episodes {
       order: 1;
     }
 
-    .app[data-mobile][data-platform='android'][data-form-factor='phone'][data-fullscreen] .danmu-pop[data-embedded][data-fullscreen] {
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] .mobile-watch[data-fullscreen][data-fullscreen-view] .danmu-pop[data-embedded][data-fullscreen] {
       width: min(360px, 54vh);
     }
 
@@ -3106,10 +3151,6 @@
     font-size: var(--fs-13);
   }
 
-  .app[data-mobile][data-form-factor='tablet'] .player__volume {
-    display: none;
-  }
-
   .app[data-mobile][data-form-factor='tablet'] .player[data-mini] {
     border-radius: 12px;
   }
@@ -3144,7 +3185,7 @@
     background: rgb(0 0 0 / 0.36);
   }
 
-  @media (max-width: 900px), (orientation: portrait) {
+  @media (max-width: 799px), (orientation: portrait) {
     .app[data-mobile][data-form-factor='tablet'] .mobile-watch {
       display: flex;
       flex-direction: column;
@@ -3157,8 +3198,9 @@
       border-radius: 0;
     }
 
-    .app[data-mobile][data-form-factor='tablet'] .mobile-watch__player {
+    .app[data-mobile][data-form-factor='tablet'] .mobile-watch:not([data-fullscreen-view]) .mobile-watch__player {
       height: auto;
+      max-height: 58vh;
       aspect-ratio: 16 / 9;
     }
 
@@ -3182,7 +3224,12 @@
     }
   }
 
-  @media (min-width: 901px) and (orientation: landscape) {
+  @media (min-width: 800px) and (orientation: landscape) {
+    .app[data-mobile][data-form-factor='tablet'] .mobile-watch__body {
+      border-radius: inherit;
+      box-shadow: inset 0 0 0 1px var(--c-line);
+    }
+
     /* Let a dim, static backdrop show through only in the unused letterbox area. */
     .app[data-mobile][data-form-factor='tablet'] .mobile-watch:not([data-fullscreen-view]) .mobile-watch__ambient {
       position: absolute;
@@ -3209,7 +3256,7 @@
     }
 
     .app[data-mobile][data-form-factor='tablet'] .mobile-watch__body .watch-head__title {
-      font-size: var(--fs-18);
+      font-size: clamp(18px, 1.7vw, 21px);
     }
 
     .app[data-mobile][data-form-factor='tablet'] .mobile-watch__body .watch-head__meta {
@@ -3246,14 +3293,14 @@
 
     .app[data-mobile][data-form-factor='tablet'] .mobile-watch__body .eplist__item {
       min-width: 0;
-      min-height: 38px;
+      min-height: 44px;
       padding-block: 9px;
       font-size: var(--fs-13);
     }
 
     .app[data-mobile][data-form-factor='tablet'] .mobile-watch__body .eps-ranges__tab {
-      height: 32px;
-      min-height: 32px;
+      height: 44px;
+      min-height: 44px;
       padding-inline: 10px;
       font-size: var(--fs-12);
     }
@@ -3351,7 +3398,8 @@
     transition: opacity var(--dur-2) var(--ease-out);
   }
 
-  .app[data-mobile] .player:not([data-mini]):not([data-idle]) .player__danmu {
+  .app[data-mobile] .player:not([data-mini]):not([data-idle]) .player__danmu,
+  .app[data-mobile] .mobile-watch[data-rotate-player] .player:not([data-mini]):not([data-idle]) .player__danmu-stage {
     -webkit-mask-image: var(--danmu-controls, none);
     mask-image: var(--danmu-controls, none);
   }
@@ -3445,6 +3493,45 @@
   .app[data-mobile] .player[data-mini] .player__video {
     /* pan-y keeps page scroll; horizontal drags reach the seek gesture. */
     touch-action: pan-y;
+  }
+
+  /* Keep the controls laid out so an unlock doesn't recreate the entire bar. */
+  .app[data-mobile] .player[data-locked] :is(.player__top, .player__bottom, .player__shade) {
+    visibility: hidden;
+    transition: none;
+  }
+
+  .app[data-mobile] .player[data-locked] :is(.player__bigplay, .player__skip, .player__recovery, .upnext, .osd) {
+    display: none;
+  }
+
+  .app[data-mobile] .player__lock-shield {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    background: transparent;
+    -webkit-touch-callout: none;
+  }
+
+  .app[data-mobile] :is(.player__lock, .player__unlock) {
+    position: absolute;
+    top: 50%;
+    left: max(var(--sp-4), var(--sal));
+    display: grid;
+    place-items: center;
+    width: 48px;
+    height: 48px;
+    color: var(--paper-50);
+    touch-action: none;
+    filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.7));
+    transform: translateY(-50%);
+  }
+
+  .app[data-mobile] .player__unlock {
+    z-index: 3;
   }
 
   .app[data-mobile] .player__gesture {
@@ -3768,7 +3855,18 @@
     height: 4px;
   }
 
+  /* The translated box spans the timeline. Its right edge carries the thumb. */
+  .app[data-mobile] .seek__cursor {
+    position: absolute;
+    top: 0;
+    right: 100%;
+    width: 100%;
+    pointer-events: none;
+    will-change: transform;
+  }
+
   .app[data-mobile] .seek__thumb {
+    left: 100%;
     top: 9px;
     scale: 1;
   }
@@ -4023,10 +4121,6 @@
   }
 
   /* ── Phone Player: Portrait 16:9 Embedded Mini-Player ── */
-  .app[data-mobile][data-form-factor='phone'] .player__volume {
-    display: none;
-  }
-
   .app[data-mobile] .player[data-mini] .player__top {
     gap: 4px;
     height: 44px;
@@ -4319,6 +4413,20 @@
       linear-gradient(to top, rgb(0 0 0 / 0.86) 0%, rgb(0 0 0 / 0.52) 20%, rgb(0 0 0 / 0) 42%);
   }
 
+  /* Paint the scrims with the controls. A separate full-size translucent
+     surface stalls the first video frame on low-memory Android GPUs. */
+  .app[data-mobile][data-platform='android'] .mobile-watch .player:not([data-mini]) .player__shade {
+    display: none;
+  }
+
+  .app[data-mobile][data-platform='android'] .mobile-watch .player:not([data-mini]) .player__top {
+    background: linear-gradient(rgb(0 0 0 / 0.76), transparent);
+  }
+
+  .app[data-mobile][data-platform='android'] .mobile-watch .player:not([data-mini]) .player__bottom {
+    background: linear-gradient(to top, rgb(0 0 0 / 0.84), transparent);
+  }
+
   .app[data-mobile][data-form-factor='phone'] .player[data-embedded]:not([data-mini]) .player__top {
     height: calc(50px + var(--sat));
     padding: var(--sat) max(var(--sp-4), var(--sar)) 0 max(var(--sp-3), var(--sal));
@@ -4531,6 +4639,11 @@
     animation: mobile-loading-pulse 1.6s var(--ease-in-out) infinite;
   }
 
+  /* Fast responses can replace the placeholders before a pulse is needed. */
+  .app[data-mobile] .grid[aria-busy] {
+    animation-delay: var(--dur-2);
+  }
+
   @keyframes mobile-loading-pulse {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.55; }
@@ -4560,7 +4673,16 @@
 
   .app[data-mobile] .player .player__panel--dialog {
     translate: none;
-    transition: transform var(--dur-3) var(--ease-out);
+    transition: transform var(--dur-2) var(--ease-out);
+  }
+
+  @keyframes player-drawer-in {
+    from { transform: translateX(24px); opacity: 0; }
+    to { transform: translateX(0); opacity: 1; }
+  }
+
+  .app[data-mobile][data-platform='android'] .player .player__panel--dialog {
+    animation: player-drawer-in var(--dur-2) var(--ease-out);
   }
 
   .app[data-mobile] .player .player__panel--dialog:is([data-starting-style], [data-ending-style]) {
@@ -4575,8 +4697,16 @@
 
   /* Only the leading content enters. A layer for a whole paginated grid can
      exceed the viewport many times over, especially on Android WebView. */
-  .app[data-mobile] :is(.player, .fade-in, .line-sheet, .line-sheet__scrim, .danmu-sheet__scrim) {
+  .app[data-mobile] :is(.fade-in, .line-sheet, .line-sheet__scrim, .danmu-sheet__scrim) {
     animation: fade-in var(--dur-2) var(--ease-out);
+  }
+
+  /* Avoid animating the contents again while their parent drawer is entering. */
+  .app[data-mobile] .player__panel .fade-in,
+  .app[data-mobile] .episode-sheet .episode-picker__body .fade-in,
+  .app[data-mobile] .line-sheet .line-sheet__head,
+  .app[data-mobile][data-platform='android'] .shelf .card[aria-hidden] {
+    animation: none;
   }
 
   .app[data-mobile] .page,
@@ -4584,8 +4714,9 @@
     animation: none;
   }
 
+  .app[data-mobile] .search-home .search__group,
   .app[data-mobile] :is(.page__head, .feature, .empty, .filters__row--sort,
-      .line-sheet__head, .search__group, .m-search-tabs) {
+      .line-sheet__head, .m-search-tabs) {
     animation: mobile-enter var(--dur-3) var(--ease-out) backwards;
   }
 
@@ -4604,8 +4735,55 @@
   }
 
   .app[data-mobile] :is(.player__top, .player__bottom, .player__shade) {
-    will-change: opacity, transform;
-    transition: opacity var(--dur-2) var(--ease-out), transform var(--dur-2) var(--ease-out);
+    transition: opacity var(--dur-1) var(--ease-out), transform var(--dur-1) var(--ease-out);
+  }
+
+  /* Change axes once. Never fade the video surface or animate its controls
+     independently while the whole player is moving. */
+  .app[data-mobile] .mobile-watch[data-rotate-player] :is(.mobile-watch__stage, .mobile-watch__player, .player, .player__video, .player__handoff, .player__top, .player__bottom, .player__shade) {
+    transition: none !important;
+    animation: none !important;
+  }
+
+  /* Allocate the rotated watch surface while the inline player is visible.
+     Allocating it on the tap causes the first fullscreen frame to miss its
+     deadline on older WebViews. */
+  .app[data-mobile] .mobile-watch[data-rotate-player] {
+    will-change: transform;
+  }
+
+  /* The portrait window stays fixed. The inline 16:9 image is 9/16 the
+     height of the rotated image. Move their centers together with a single
+     transform, without resizing the video or scroller at each step. */
+  @media (orientation: portrait) and (prefers-reduced-motion: no-preference) {
+    @keyframes player-expand {
+      from { transform: translateX(calc(var(--native-top) + 28.125vw - 50vh)) rotate(-90deg) scale(0.5625); }
+      to { transform: translateX(0) rotate(0deg) scale(1); }
+    }
+
+    @keyframes player-collapse {
+      from { transform: translateY(calc(50vh - 28.125vw - var(--native-top))) rotate(90deg) scale(1.777778); }
+      to { transform: translateY(0) rotate(0deg) scale(1); }
+    }
+
+    .app[data-mobile] .mobile-watch[data-animate-rotation] .mobile-watch__stage[data-turn='enter'] .mobile-watch__player {
+      animation: player-expand 230ms var(--ease-in-out) both !important;
+    }
+
+    .app[data-mobile] .mobile-watch[data-animate-rotation] .mobile-watch__stage[data-turn='exit'] .mobile-watch__player {
+      z-index: var(--z-panel);
+      animation: player-collapse 210ms var(--ease-in-out) both !important;
+    }
+
+    /* Keep the inline details behind the expanding player until it covers them. */
+    .app[data-mobile][data-form-factor='phone'] .mobile-watch[data-animate-rotation][data-fullscreen-view] .mobile-watch__stage[data-turn='enter'] + .mobile-watch__info {
+      top: 0;
+      left: 0;
+      visibility: visible;
+      transform-origin: top left;
+      transform: translate(calc(var(--native-top) + 56.25vw), 100vw) rotate(-90deg);
+      animation: fade-in 190ms ease-in reverse both;
+    }
   }
 
   .app[data-mobile] .player[data-idle] :is(.player__top, .player__bottom) {
@@ -4657,7 +4835,21 @@
     transition-duration: 0s;
   }
 
+  .app[data-mobile][data-form-factor='tablet'] .filters .chip,
+  .app[data-mobile] .episode-picker__body .ep,
+  .app[data-mobile] .watch-eps .ep,
+  .app[data-mobile] .player .icon-btn {
+    transition-property: transform, opacity;
+  }
+
   @media (prefers-reduced-motion: reduce) {
+    /* The global 0.01ms rule otherwise transitions every property, including
+       the viewport axes, for a frame before the rotated video can be painted. */
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'],
+    .app[data-mobile][data-platform='android'][data-form-factor='phone'] :is(.mobile-watch, .mobile-watch__stage, .mobile-watch__player) {
+      transition-property: none;
+    }
+
     .app[data-mobile] .m-hero__dot[data-active] .hero__timer {
       animation: none;
       transform: scaleX(1);

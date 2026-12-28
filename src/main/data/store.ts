@@ -24,6 +24,11 @@ export class MetadataStore {
   get(id: string) { return this.entries.get(id); }
   values() { return [...this.entries.values()]; }
 
+  discard(record: Normalized) {
+    // A concurrent detail request may already have replaced this search hit.
+    if (this.entries.get(record.item.id) === record) this.entries.delete(record.item.id);
+  }
+
   set(records: Normalized[]) {
     for (const value of records) {
       const id = value.item.id;

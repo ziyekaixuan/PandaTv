@@ -2,7 +2,6 @@ import { memo, useEffect, useRef } from 'react'
 import DanmuJs from 'danmu.js'
 import type { DanmuOverlayProps, DanmuViewport } from './danmu-layout'
 import {
-  emptyViewport,
   measureDanmuAvoidBand,
   measureMobileDanmuViewport,
   nativeRect,
@@ -35,8 +34,7 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
   miniRef.current = mini
   const avoidNoticeRef = useRef(avoidNotice)
   avoidNoticeRef.current = avoidNotice
-  const viewportRef = useRef<DanmuViewport>(emptyViewport)
-  const layoutApiRef = useRef<{ layout(): void } | null>(null)
+  const scheduleLayoutRef = useRef<(() => void) | null>(null)
   const blockKey = (options.blockWords ?? []).join('\u0000')
 
   useEffect(() => {
@@ -46,8 +44,7 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
     if (!video || !host || !stage) return
 
     if (!enabled) {
-      layoutApiRef.current = null
-      viewportRef.current = emptyViewport
+      scheduleLayoutRef.current = null
       host.style.width = '0px'
       host.style.height = '0px'
       stage.innerHTML = ''
@@ -59,19 +56,20 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
     let rotated = isPlayerRotated(video)
 
     // danmu.js measures containers and bullets with getBoundingClientRect().
-    // Android fullscreen is a CSS 90-degree rotation of .app, so those rects
-    // swap axes. Translate measurements back into the player's logical space
-    // while the rotated ancestor is active.
+    // Legacy Android fullscreen is a CSS 90-degree rotation of the watch page,
+    // so those rects swap axes. Translate measurements back into the player's
+    // logical space while the rotated ancestor is active.
     const logicalRect = function (this: Element): DOMRect {
       const rect = nativeRect(this)
       if (!rotated) return rect
-      const app = host.closest<HTMLElement>('.app')
-      if (!app) return rect
-      const appRect = nativeRect(app)
-      const left = rect.top - appRect.top
-      const top = appRect.right - rect.right
-      const right = rect.bottom - appRect.top
-      const bottom = appRect.right - rect.left
+      const rotatedHost = host.closest<HTMLElement>('.mobile-watch[data-rotate-player][data-fullscreen]')
+      const coordinateHost = rotatedHost ?? host.closest<HTMLElement>('.app[data-fullscreen]')
+      if (!coordinateHost) return rect
+      const hostRect = nativeRect(coordinateHost)
+      const left = rect.top - hostRect.top
+      const top = hostRect.right - rect.right
+      const right = rect.bottom - hostRect.top
+      const bottom = hostRect.right - rect.left
       const width = rect.height
       const height = rect.width
       return {
@@ -92,6 +90,10 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
     }
 
     const player = video.parentElement
+    const turningStage = video.closest('.mobile-watch[data-rotate-player] .mobile-watch__stage')
+    // Limit the mask texture to the occupied lanes on phones rotating in place.
+    // The stage shares the host's horizontal origin, but starts below its top inset.
+    const mask = turningStage ? stage : host
     const topControls = player?.querySelector<HTMLElement>('.player__top') ?? null
     const heading = topControls?.querySelector<HTMLElement>('.player__heading')
     const measure = (): { viewport: DanmuViewport; placement: MobileDanmuPlacement } => {
@@ -105,10 +107,6 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
       // avoid-band pass may fall back to the full band when no clear lane fits.
       const rendered = renderOptions(optionsRef.current, base, true, miniRef.current)
       const placement = mobileDanmuPlacement(base, rendered, optionsRef.current, avoidBand)
-      // danmu.js repositions active comments relative to zero on font changes. Put the
-      // inset on the stage so existing and newly added comments share the same origin.
-      stage.style.top = `${placement.area.start * base.height}px`
-      stage.style.height = `${placement.area.lines * placement.channelSize}px`
       if (!miniRef.current && topControls && heading && base.width) {
         // The picture may be narrower than the player. Measure both edges in
         // unrotated coordinates, without including control fade transforms.
@@ -120,16 +118,19 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
         // width starting at the first lane clear of the title and cast icon.
         const start = placement.area.start * base.height
         const lanes = Math.max(0, Math.ceil((base.topControls + 2 - start) / placement.channelSize))
-        const depth = start + lanes * placement.channelSize
+        const depth = (mask === stage ? 0 : start) + lanes * placement.channelSize
         const edges = `linear-gradient(to right, transparent ${left}px, #000 ${left + fade}px, ${cast ? `#000 ${right - fade}px, transparent ${right}px` : '#000 100%'})`
         const lower = `linear-gradient(to bottom, transparent ${depth - 4}px, #000 ${depth + 4}px)`
-        host.style.setProperty('--danmu-controls', `${edges}, ${lower}`)
-      } else host.style.removeProperty('--danmu-controls')
+        mask.style.setProperty('--danmu-controls', `${edges}, ${lower}`)
+      } else mask.style.removeProperty('--danmu-controls')
+      // Read control offsets before resizing the stage. Its inset keeps old
+      // and new comments on the same origin when the font size changes.
+      stage.style.top = `${placement.area.start * base.height}px`
+      stage.style.height = `${placement.area.lines * placement.channelSize}px`
       return { viewport, placement }
     }
 
-    let initial = measure()
-    viewportRef.current = initial.viewport
+    const initial = measure()
     const pool = buildMobileDanmuComments(comments, optionsRef.current, initial.placement.fontSize)
     let appliedLines = initial.placement.area.lines
     const freshTimeline = () => mobileDanmuTimeline(pool, Math.max(0, Math.round(video.currentTime * 1000) - 50), appliedLines)
@@ -192,16 +193,15 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
     }
 
     const layout = () => {
-      if (disposed) return
+      // Let the stage and controls switch axes before reading their bounds.
+      if (disposed || turningStage?.hasAttribute('data-turn')) return
       const next = measure()
-      viewportRef.current = next.viewport
       applyPlacement(next.placement, next.viewport)
     }
 
     stage.style.fontSize = `${initial.placement.fontSize}px`
     stage.style.opacity = String(initial.placement.opacity)
     engine.setPlayRate('scroll', video.playbackRate || 1)
-    layoutApiRef.current = { layout }
 
     const pauseEngine = () => {
       if (engine.status === 'playing') engine.pause()
@@ -242,13 +242,14 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
 
     let layoutFrame = 0
     const scheduleLayout = () => {
-      rotated = isPlayerRotated(video)
       if (layoutFrame || disposed) return
       layoutFrame = requestAnimationFrame(() => {
         layoutFrame = 0
         layout()
       })
     }
+    // A single rotation also changes mini mode, control sizes and app attributes.
+    scheduleLayoutRef.current = scheduleLayout
 
     const bottomControls = player?.querySelector<HTMLElement>('.player__bottom') ?? null
     const observer = new ResizeObserver(scheduleLayout)
@@ -261,6 +262,11 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
     const app = host.closest<HTMLElement>('.app')
     const attributes = app ? new MutationObserver(scheduleLayout) : null
     attributes?.observe(app!, { attributes: true, attributeFilter: ['data-fullscreen'] })
+    const rotatingWatch = host.closest<HTMLElement>('.mobile-watch[data-rotate-player]')
+    if (rotatingWatch) attributes?.observe(rotatingWatch, {
+      attributes: true, attributeFilter: ['data-fullscreen', 'data-fullscreen-view'],
+    })
+    if (turningStage) attributes?.observe(turningStage, { attributes: true, attributeFilter: ['data-turn'] })
     if (topControls) attributes?.observe(topControls, { childList: true })
 
     video.addEventListener('play', onPlay)
@@ -276,9 +282,6 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
     video.addEventListener('ratechange', onRateChange)
     document.addEventListener('visibilitychange', onVisibility)
 
-    initial = measure()
-    viewportRef.current = initial.viewport
-    applyPlacement(initial.placement, initial.viewport)
     startEngine()
 
     return () => {
@@ -300,10 +303,10 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
       video.removeEventListener('loadedmetadata', onLoadedMetadata)
       video.removeEventListener('ratechange', onRateChange)
       document.removeEventListener('visibilitychange', onVisibility)
-      layoutApiRef.current = null
-      viewportRef.current = emptyViewport
+      scheduleLayoutRef.current = null
       uninstallLanes()
       engine.destroy()
+      mask.style.removeProperty('--danmu-controls')
       stage.innerHTML = ''
       stage.style.opacity = ''
       stage.style.fontSize = ''
@@ -317,7 +320,7 @@ export const MobileDanmuOverlay = memo(function MobileDanmuOverlay({
   }, [blockKey, comments, enabled, options.colorMode, videoRef])
 
   useEffect(() => {
-    layoutApiRef.current?.layout()
+    scheduleLayoutRef.current?.()
   }, [
     avoidNotice,
     enabled,

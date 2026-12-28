@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { DesktopPlatform, PandaBridge } from '../shared/api'
+import type { DesktopPlatform, PandaBridge, SearchResults } from '../shared/api'
 import { unwrap } from '../shared/rpc'
 
 const desktopPlatform: DesktopPlatform = process.platform === 'darwin' ? 'darwin' : process.platform === 'linux' ? 'linux' : 'win32'
@@ -10,7 +10,9 @@ function subscribe<T>(channel: string, callback: (value: T) => void): () => void
   ipcRenderer.on(channel, listener)
   return () => ipcRenderer.removeListener(channel, listener)
 }
+let searchRequest = 0
 const bridge: PandaBridge = {
+  syncHistory: () => call('history.sync'),
   routes: {
     get: () => call('routes.get'),
     builtInSources: () => call('routes.builtInSources'),
@@ -34,7 +36,15 @@ const bridge: PandaBridge = {
     cancelLibrary: request => call('data.cancelLibrary', request),
     person: id => call('data.person', id), personWorks: (id, cursor) => call('data.personWorks', id, cursor),
     byIds: ids => call('data.byIds', ids), search: q => call('data.search', q),
-    searchResults: q => call('data.searchResults', q),
+    searchResults: async (q, preview) => {
+      if (!preview) return call<SearchResults>('data.searchResults', q)
+      const request = String(++searchRequest)
+      const remove = subscribe<{ request: string; results: SearchResults }>('panda:search-preview', event => {
+        if (event.request === request) preview(event.results)
+      })
+      try { return await call<SearchResults>('data.searchResults', q, request) }
+      finally { remove() }
+    },
     suggest: q => call('data.suggest', q), hotSearches: () => call('data.hotSearches'),
     titleHints: q => call('data.titleHints', q),
     playback: (id, episode, quality, key) => call('data.playback', id, episode, quality, key),

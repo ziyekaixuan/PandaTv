@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { md5Hex, sha256Hex, toBase64Url, utf8ToBase64 } from '../src/shared/hash'
 import { resolveFormFactor, isMobilePlatform, isAppleMobile } from '../src/renderer/device'
 import { initialUserState, parseUserState, reduceUser } from '../src/shared/user-state'
+import * as fc from 'fast-check'
 
 describe('pure hash helpers parity with Node crypto', () => {
   const vectors = ['', 'abc', 'Panda 影视 弹幕 123', 'a'.repeat(55), 'a'.repeat(56), 'a'.repeat(64), 'a'.repeat(128)]
@@ -61,6 +62,31 @@ describe('mobile & tablet form-factor detection', () => {
 })
 
 describe('shared user state reducer', () => {
+  it('retains independently changed settings and recent searches across repeated reloads', () => {
+    const edits = fc.array(fc.oneof(
+      fc.record({ type: fc.constant('settings' as const), patch: fc.record({ muted: fc.boolean() }) }),
+      fc.record({ type: fc.constant('settings' as const), patch: fc.record({ volume: fc.integer({ min: 0, max: 100 }).map(n => n / 100) }) }),
+      fc.record({ type: fc.constant('search:add' as const), query: fc.constantFrom(' 飞驰 ', '星球', '飞驰', ' ') }),
+      fc.constant({ type: 'search:clear' as const }),
+    ), { minLength: 1, maxLength: 30 })
+    fc.assert(fc.property(edits, actions => {
+      let state = initialUserState()
+      const settings = { ...state.settings }
+      const history = new Set<string>()
+      for (const action of actions) {
+        if (action.type === 'settings') Object.assign(settings, action.patch)
+        else if (action.type === 'search:clear') history.clear()
+        else if (action.query.trim()) {
+          history.delete(action.query.trim())
+          history.add(action.query.trim())
+        }
+        state = parseUserState(JSON.stringify(reduceUser(state, action)))
+      }
+      expect(state.settings).toEqual(settings)
+      expect(state.searches).toEqual([...history].reverse())
+    }))
+  })
+
   it('opens older duplicate records with the latest progress and unique, nonempty searches', () => {
     const entry = { id: 'db-41', episode: 1, position: 20, duration: 100, at: 100 }
     const state = parseUserState(JSON.stringify({

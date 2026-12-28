@@ -1,6 +1,6 @@
 import { decompressBrotli, md5, parseIqiyiDecompressedPayload } from '../codec'
 import { buildQueryString, danmuGetJson, danmuRequest, runPool } from '../http'
-import { extractEpisodeNumberFromTitle } from '../matcher'
+import { extractEpisodeNumberFromTitle, varietyEpisodeTitle } from '../matcher'
 import { segmentIndices, type DanmuRange } from '../segments'
 import {
   PLATFORM_LABELS,
@@ -224,7 +224,9 @@ export async function getIqiyiEpisodes(candidate: DanmuCandidate, signal?: Abort
         const id = numericId ?? pageUrl.match(/v_(\w+)/)?.[1]
         if (!id || seen.has(id)) return
         seen.add(id)
-        const title = String(epData.short_display_name || epData.title || '')
+        const title = candidate.type === '综艺'
+          ? varietyEpisodeTitle(epData.short_display_name, epData.title)
+          : String(epData.short_display_name || epData.title || '')
         const orderNum = Number(epData.album_order)
         const num = Number.isInteger(orderNum) && orderNum > 0 ? orderNum : extractEpisodeNumberFromTitle(title)
         out.push({

@@ -29,8 +29,11 @@ for (const [key, chunk] of Object.entries(manifest)) {
 }
 for (const [label, files] of [['modern', modernPolyfills], ['legacy', legacyPolyfills]]) {
   if (!files.length) throw new Error(`Missing ${label} polyfills entry in ${platform} bundle`)
-  const combined = files.map(file => readFileSync(join(directory, file), 'utf8')).join('\n')
-  if (!combined.includes('AbortController') || !combined.includes('AbortSignal')) {
+  // Mobile installs the constructors synchronously in each entry, before loading the bridge.
+  const startup = platform === 'mobile' ? [manifest[label === 'legacy' ? 'index-legacy.html' : 'index.html'].file] : files
+  const combined = startup.map(file => readFileSync(join(directory, file), 'utf8')).join('\n')
+  if (!combined.includes('[object AbortController]') || !combined.includes('[object AbortSignal]') ||
+      (platform === 'mobile' && !combined.includes('__pandaAbortFetchPatched'))) {
     throw new Error(`Missing AbortController/AbortSignal polyfill in ${platform} ${label} bundle`)
   }
 }

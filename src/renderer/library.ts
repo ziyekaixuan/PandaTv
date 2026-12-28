@@ -6,8 +6,8 @@ import { pageMemory } from './page-memory'
 let nextRequest = 0
 
 /** Read cached rows first, then enrich small groups; only requested pages issue network reads. */
-export function usePagedLibrary(ids: string[], cacheKey: string) {
-  const identity = ids.join(',')
+export function usePagedLibrary(ids: string[], cacheKey: string, recovered: string[] = []) {
+  const identity = ids.join(',') + '|' + recovered.join(',')
   const [snapshot, setSnapshot] = useState(() => pageMemory.get(cacheKey)?.library)
   const [loading, setLoading] = useState(Boolean(ids.length && !snapshot))
   const [error, setError] = useState<unknown>(null)
@@ -18,6 +18,7 @@ export function usePagedLibrary(ids: string[], cacheKey: string) {
     const request = `library-${++nextRequest}`
     const records = new Map<string, MediaItem>(snapshot?.items.map(item => [item.id, item]))
     const failed = new Map<string, LibraryFailure>(snapshot?.failures.map(failure => [failure.id, failure]))
+    for (const id of recovered) failed.delete(id)
     // Keep the first unrequested ID as an anchor, even when the last visible row is removed and restored.
     const remaining: string[] = []
     let beforeLoaded = 0

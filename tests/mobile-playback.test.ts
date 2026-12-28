@@ -65,9 +65,9 @@ const show: MediaItem = {
   genres: ['剧情'],
 }
 
-function makeService(aliases: string[] = []) {
+function makeService(aliases: string[] = [], item: MediaItem = show) {
   const douban = {
-    subject: vi.fn(async () => show),
+    subject: vi.fn(async () => item),
     getMetadata: vi.fn(() => ({ aliases })),
   }
   const signal = new AbortController().signal
@@ -677,6 +677,21 @@ describe('MobilePlaybackService regressions', () => {
     const service = trackService(douban as never, routes)
     expect(await service.availability(show.id)).toEqual({ episodes: 30 })
     expect((await service.sources(show.id, 1)).list.some(source => source.name === 'Verified')).toBe(true)
+  })
+
+  it('retains split issues for danmu even when duplicate names prevent a titled catalogue', async () => {
+    const titles = ['加更', '第1期', '加更', '第2期上', '第2期下']
+    mocks.proxyFetch.mockImplementation(async (url: string) => {
+      if (url === SOURCE_RULES_URL) return { status: 200, url, text: rulesManifest }
+      return vodResponse(url, titles.map((title, i) => title + '$https://media.example.org/' + i + '.mp4'))
+    })
+    const service = makeService([], { ...show, type: 'variety' })
+    const catalogue = await service.availability(show.id)
+    expect(catalogue.episodeTitles).toBeUndefined()
+    // The mobile player pins numbered entries to their slots before filling in specials.
+    expect(catalogue.danmuTitles).toEqual(['第1期', '加更', '加更', '第2期上', '第2期下'])
+    const playback = await service.playbackFrom(show.id, 5, 'mixed')
+    expect(new URL(playback.url).searchParams.get('u')).toBe('https://media.example.org/4.mp4')
   })
 
   it('exposes the complete named catalogue alongside a short numbered line', async () => {

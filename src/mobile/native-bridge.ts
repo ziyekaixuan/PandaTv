@@ -12,6 +12,8 @@ export interface NativeHostConfig {
   arch: string
   origin: string
   fixturePort?: number
+  rotatePlayerInPage?: boolean
+  animatePlayerRotation?: boolean
 }
 
 declare global {
@@ -42,6 +44,8 @@ export async function loadNativeConfig(): Promise<NativeHostConfig> {
       arch: injected.arch || 'arm64',
       origin: injected.origin || window.location.origin,
       fixturePort: injected.fixturePort,
+      rotatePlayerInPage: injected.rotatePlayerInPage,
+      animatePlayerRotation: injected.animatePlayerRotation,
     }
     return cachedConfig
   }
@@ -57,6 +61,8 @@ export async function loadNativeConfig(): Promise<NativeHostConfig> {
           arch: parsed.arch || 'arm64',
           origin: parsed.origin || window.location.origin,
           fixturePort: parsed.fixturePort,
+          rotatePlayerInPage: parsed.rotatePlayerInPage,
+          animatePlayerRotation: parsed.animatePlayerRotation,
         }
         return cachedConfig
       }

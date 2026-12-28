@@ -53,12 +53,19 @@ class LocalProxyServer(
     private val updater: MobileUpdater? = null,
     private val onInstallApk: ((File) -> String)? = null,
     private val context: android.content.Context? = null,
+    private val rotatePlayerInPage: Boolean = false,
+    private val animatePlayerRotation: Boolean = false,
 ) {
     private val tvBox by lazy { context?.let { app.panda.tv.tvbox.TvBoxNativeHost(it, { port }, onCloudLogin = { scope, provider, specs ->
         onNativeAction?.invoke(NativeAction("cloud-login", gson.toJsonTree(mapOf("scope" to scope, "provider" to provider.id,
             "specs" to specs.map { mapOf("url" to it.url, "md5" to it.md5) })).asJsonObject))
     }) } }
     internal var casting: MobileCasting? = null
+    private val historySync = context?.let { appContext ->
+        MobileHistorySync(appContext) { id ->
+            onNativeAction?.invoke(NativeAction("history-transfer", JsonObject().apply { addProperty("id", id) }))
+        }
+    }
     private val gson = Gson()
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
@@ -154,6 +161,7 @@ class LocalProxyServer(
     }
 
     fun stop() {
+        historySync?.stop()
         casting?.close()
         tvBox?.close()
         running.set(false)
@@ -200,6 +208,13 @@ class LocalProxyServer(
 
             when {
                 req.path == "/__panda/config.json" && req.method == "GET" -> handleConfig(output)
+                req.path == "/__panda/history-sync" && req.method == "POST" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    val result = runCatching {
+                        checkNotNull(historySync).request(gson.fromJson(String(req.body, Charsets.UTF_8), JsonObject::class.java))
+                    }
+                    writeJson(output, if (result.isSuccess) 200 else 503, result.getOrNull() ?: JsonObject())
+                }
                 req.path.startsWith("/__panda/spider/media/") && req.method == "GET" -> {
                     try {
                         val host = tvBox ?: error("TVBox 原生服务不可用")
@@ -390,6 +405,8 @@ class LocalProxyServer(
         val obj = JsonObject().apply {
             addProperty("token", sessionKey)
             addProperty("platform", "android")
+            addProperty("rotatePlayerInPage", rotatePlayerInPage)
+            addProperty("animatePlayerRotation", animatePlayerRotation)
             addProperty("version", appVersion)
             addProperty("arch", arch)
             addProperty("origin", origin)

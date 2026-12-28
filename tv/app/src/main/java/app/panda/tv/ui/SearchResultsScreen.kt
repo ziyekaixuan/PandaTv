@@ -28,6 +28,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal class SearchResultsScreen(
     ctx: Context,
@@ -144,23 +145,36 @@ internal class SearchResultsScreen(
         body.removeAllViews()
         body.addView(Theme.loadingBox(ctx))
         searchJob = scope.launch {
+            var previewed = false
             val found = try {
-                awaitScreenRequest(scope) { nav.app.douban.searchResults(query, findCredits = nav.app.playback::findCredits) }
+                awaitScreenRequest(scope) {
+                    nav.app.douban.searchResults(query, preview = { films ->
+                        withContext(Dispatchers.Main.immediate) {
+                            applySearchResults(films)
+                            previewed = true
+                        }
+                    }, findCredits = nav.app.playback::findCredits)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                if (previewed) return@launch
                 body.removeAllViews()
                 body.addView(Theme.emptyOrErrorBox(ctx, Copy.errorText(error), Copy.Action.RETRY, focusRetry = true) { load() })
                 return@launch
             }
-            applySearchResults(found)
+            if (!previewed || result != found) applySearchResults(found, preserveFocus = previewed)
             if (found.incomplete) scheduleSilentRetry()
         }
     }
 
     private fun applySearchResults(found: SearchResults, preserveFocus: Boolean = false) {
         if (preserveFocus && grid.selectedPosition >= 0) position = grid.selectedPosition
-        val previous = if (preserveFocus && feature?.hasFocus() != true) visibleItems.getOrNull(position)?.id else null
+        val previous = when {
+            !preserveFocus -> null
+            feature?.hasFocus() == true -> result.items.firstOrNull { active == null || result.category(it) == active }?.id
+            else -> visibleItems.getOrNull(position)?.id
+        }
         result = found
         val keyword = found.keyword ?: query
         if (rememberSearch) {

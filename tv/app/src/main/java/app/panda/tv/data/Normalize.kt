@@ -41,6 +41,15 @@ object Normalize {
             "武侠 灾难 西部 家庭 运动 动画 纪录片 短片 儿童 同性 古装 真人秀 脱口秀 戏曲 舞台艺术 黑色电影 情色"
         ).split(' ').toSet()
     private val VARIETY_GENRES = setOf("真人秀", "脱口秀", "综艺")
+    private val searchOnly = Regex("""(?:^|[\s,，、/|])(?:同性|[男女]?同性[恋戀]|男同|女同|百合|耽美|BL|GL)(?=$|[\s,，、/|])""", RegexOption.IGNORE_CASE)
+    private val anime = Regex("""(?:^|[\s,，、/|])(?:动画|动漫)(?=$|[\s,，、/|])""")
+    fun hideFromRecommendations(genres: List<String>, tags: List<String> = emptyList()): Boolean =
+        (genres.any(searchOnly::containsMatchIn) || tags.any(searchOnly::containsMatchIn)) &&
+            genres.none(anime::containsMatchIn) && tags.none(anime::containsMatchIn)
+
+    private val catalogueKey = Regex("vod-[a-f0-9]{24}")
+    fun isCatalogueId(id: String) = catalogueKey.matches(id)
+    fun mediaKey(id: String) = if (isCatalogueId(id)) id else "db-${subjectId(id)}"
 
     fun subjectId(value: String): String {
         val id = if (value.startsWith("db-")) value.substring(3) else value
@@ -87,7 +96,9 @@ object Normalize {
         val year = if (parts.isNotEmpty() && YEAR_4.matches(parts[0])) parts.removeAt(0).toInt() else null
         if (parts.isNotEmpty() && parts[0] in LEGACY_CATEGORIES) parts.removeAt(0)
         val region = parts.getOrNull(0)?.takeIf { it.isNotEmpty() }
-        val genres = parts.getOrNull(1)?.split(Regex("\\s+"))?.filter { it in FORMAL_GENRES } ?: emptyList()
+        val genres = parts.getOrNull(1)?.split(Regex("\\s+"))?.filter {
+            it in FORMAL_GENRES || it == "动漫" || searchOnly.containsMatchIn(it)
+        } ?: emptyList()
         return SubtitleParts(year, region, genres)
     }
 
@@ -98,7 +109,7 @@ object Normalize {
         return if (kind == "tv") MediaType.TV else MediaType.MOVIE
     }
 
-    fun normalize(value: Any?, fallbackKind: String = "movie"): Normalized? {
+    fun normalize(value: Any?, fallbackKind: String = "movie", allowCatalogue: Boolean = false): Normalized? {
         val wrapper = Json.row(value)
         val source = if (wrapper["target"] != null) Json.row(wrapper["target"]) else wrapper
         val card = Json.text(wrapper["card"])
@@ -109,7 +120,8 @@ object Normalize {
             if (it.toDouble() == it.toLong().toDouble()) it.toLong().toString() else null
         }
         val title = Json.text(source["title"])
-        if (id == null || !DIGITS_1_16.matches(id) || title == null || title.length > 300) return null
+        val local = allowCatalogue && rawKind == "tv" && id != null && isCatalogueId(id)
+        if (id == null || (!local && !DIGITS_1_16.matches(id)) || title == null || title.length > 300) return null
 
         val subtitle = subtitleParts(source["card_subtitle"])
         val genres = (strings(source["genres"]) + subtitle.genres).distinct()
@@ -141,12 +153,18 @@ object Normalize {
             Person(name, Json.text(row["character"]))
         }
         val backdrop = Json.list(source["photos"]).firstNotNullOfOrNull { imageUrl(it) }
+        val tags = Json.list(source["tags"]).flatMap { v ->
+            if (v is String) listOf(v)
+            else Json.text(Json.row(v)["name"])?.split(Regex("\\s+")) ?: emptyList()
+        }
 
+        val type = mediaType(rawKind, genres, source["is_show"] == true)
         val item = MediaItem(
-            id = "db-$id",
+            id = if (local) id else "db-$id",
             title = title,
-            type = mediaType(rawKind, genres, source["is_show"] == true),
+            type = type,
             genres = genres,
+            hideFromRecommendations = type != MediaType.ANIME && hideFromRecommendations(genres, tags),
             poster = poster,
             backdrop = backdrop,
             year = year,
@@ -160,10 +178,6 @@ object Normalize {
             cast = cast.takeIf { it.isNotEmpty() },
         )
 
-        val tags = Json.list(source["tags"]).flatMap { v ->
-            if (v is String) listOf(v)
-            else Json.text(Json.row(v)["name"])?.split(Regex("\\s+")) ?: emptyList()
-        }
         val aliases = strings(source["aka"]).filter { it.length <= 120 }.take(30)
         return Normalized(
             item = item,

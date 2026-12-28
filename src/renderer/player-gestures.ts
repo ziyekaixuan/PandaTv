@@ -10,6 +10,10 @@ const HOLD_RATE = SPEEDS[SPEEDS.length - 1]
 const MIN_PINCH_DISTANCE = 20
 const PINCH_ACTIVATION_DELTA = 8
 
+export function isDoubleTap(previous: { time: number; x: number; y: number }, x: number, y: number, now: number) {
+  return now - previous.time < DOUBLE_TAP_MS && Math.hypot(previous.x - x, previous.y - y) < 44
+}
+
 type Contact = {
   pointer: number
   element: HTMLVideoElement
@@ -39,6 +43,8 @@ type PinchState = {
   latest: PinchTarget
 }
 
+export type SwipePreview = { position: number; delta: number }
+
 type Options = {
   video: RefObject<HTMLVideoElement | null>
   enabled: boolean
@@ -48,6 +54,7 @@ type Options = {
   onReveal(): void
   onHide(): void
   onToggle(): void
+  onPreview(preview: SwipePreview | undefined): void
   onSeek(position: number): void
   onPinchChange?(target: PinchTarget): void
   onPinchEnd?(target: PinchTarget): void
@@ -68,6 +75,7 @@ export function usePlayerGestures({
   onReveal,
   onHide,
   onToggle,
+  onPreview,
   onSeek,
   onPinchChange,
   onPinchEnd,
@@ -78,21 +86,23 @@ export function usePlayerGestures({
   onBrightness,
 }: Options) {
   const contact = useRef<Contact>(undefined)
-  const lastTap = useRef<{ time: number; x: number; y: number; timer?: ReturnType<typeof setTimeout> }>(undefined)
+  const lastTap = useRef<{ time: number; x: number; y: number }>(undefined)
+  const previewFrame = useRef(0)
   const pointers = useRef(new Map<number, { x: number; y: number }>())
   const pinch = useRef<PinchState>(undefined)
   const pinchSuppressUntil = useRef(0)
   const [boosting, setBoosting] = useState(false)
-  const [preview, setPreview] = useState<{ position: number; delta: number } | { adjust: 'volume' | 'brightness'; value: number }>()
+  const [preview, setPreview] = useState<{ adjust: 'volume' | 'brightness'; value: number }>()
   const [zooming, setZooming] = useState<PinchTarget>()
 
-  const clearTap = () => {
-    clearTimeout(lastTap.current?.timer)
-    lastTap.current = undefined
+  const cancelPreview = () => {
+    if (previewFrame.current) cancelAnimationFrame(previewFrame.current)
+    previewFrame.current = 0
   }
 
   const cancelSingleContact = () => {
-    clearTap()
+    lastTap.current = undefined
+    cancelPreview()
     const current = contact.current
     if (!current) return
     contact.current = undefined
@@ -102,12 +112,14 @@ export function usePlayerGestures({
       current.element.playbackRate = current.restoreRate
       setBoosting(false)
     }
-    if (current.target !== undefined || current.adjust !== undefined) setPreview(undefined)
+    if (current.target !== undefined) onPreview(undefined)
+    if (current.adjust !== undefined) setPreview(undefined)
   }
 
   const endPinch = (commit: boolean) => {
     const current = pinch.current
     if (!current) return
+    cancelPreview()
     pinch.current = undefined
     setZooming(undefined)
     if (current.active) {
@@ -199,7 +211,6 @@ export function usePlayerGestures({
     }
     if (pointers.current.size > 2 || pinch.current) return
     if (!event.isPrimary) return
-    clearTimeout(lastTap.current?.timer)
     const current: Contact = {
       element, pointer: event.pointerId, bounds: element.getBoundingClientRect(),
       rotated: isPlayerRotated(element), startedPaused: element.paused,
@@ -210,7 +221,7 @@ export function usePlayerGestures({
     if (element.paused || element.playbackRate >= HOLD_RATE) return
     current.hold = setTimeout(() => {
       if (contact.current !== current || element.paused || element.ended || element.seeking || element.readyState < 2) return
-      clearTap()
+      lastTap.current = undefined
       // Only override the live element. Saved speed and adaptive speed stay independent.
       current.restoreRate = element.playbackRate
       current.restoreDefaultRate = element.defaultPlaybackRate
@@ -238,8 +249,11 @@ export function usePlayerGestures({
         activePinch.coverScale,
       )
       activePinch.latest = next
-      setZooming(next)
-      onPinchChange?.(next)
+      if (!previewFrame.current) previewFrame.current = requestAnimationFrame(() => {
+        previewFrame.current = 0
+        setZooming(activePinch.latest)
+        onPinchChange?.(activePinch.latest)
+      })
       return
     }
     const current = contact.current
@@ -266,7 +280,7 @@ export function usePlayerGestures({
         // the vertical pan and pointercancel kills this.)
         if (vertical && Math.abs(dy) > Math.abs(dx)) {
           clearTimeout(current.hold)
-          clearTap()
+          lastTap.current = undefined
           const startAlong = current.rotated ? current.y : current.x
           const center = current.rotated
             ? bounds.top + bounds.height / 2
@@ -278,7 +292,7 @@ export function usePlayerGestures({
         return cancel()
       }
       clearTimeout(current.hold)
-      clearTap()
+      lastTap.current = undefined
     }
     // A full swipe covers at most two minutes, and never more than the clip itself.
     const width = current.rotated ? bounds.height : bounds.width
@@ -286,7 +300,11 @@ export function usePlayerGestures({
     const position = Math.max(0, Math.min(current.start + offset, element.duration - 0.1))
     if (position === current.target) return
     current.target = position
-    setPreview({ position, delta: Math.round(position - current.start) })
+    if (!previewFrame.current) previewFrame.current = requestAnimationFrame(() => {
+      previewFrame.current = 0
+      const target = current.target!
+      onPreview({ position: target, delta: Math.round(target - current.start) })
+    })
   }
 
   const onPointerUp = (event: PointerEvent<HTMLVideoElement>) => {
@@ -308,20 +326,19 @@ export function usePlayerGestures({
     }
     const now = Date.now()
     if (now - current.time >= HOLD_MS) return
-    if (previous && now - previous.time < DOUBLE_TAP_MS && Math.hypot(previous.x - current.x, previous.y - current.y) < 44) {
+    if (previous && isDoubleTap(previous, current.x, current.y, now)) {
       onToggle()
       return
     }
+    // Give the first tap immediate feedback. A second tap toggles playback and wakes the controls.
     if (idle) onReveal()
-    lastTap.current = {
-      time: now, x: current.x, y: current.y,
-      timer: idle ? undefined : setTimeout(onHide, DOUBLE_TAP_MS),
-    }
+    else onHide()
+    lastTap.current = { time: now, x: current.x, y: current.y }
   }
 
   return {
-    boosting,
-    preview, zooming, holdRate: HOLD_RATE,
+    boosting, preview,
+    zooming, holdRate: HOLD_RATE,
     handlers: {
       onPointerDown, onPointerMove, onPointerUp, onPointerCancel: cancel,
       onLostPointerCapture: () => { if (contact.current && !pinch.current) cancelSingleContact() },

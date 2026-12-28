@@ -114,10 +114,11 @@ export function measureDanmuAvoidBand(layer: HTMLElement, video: HTMLVideoElemen
   const layerRect = nativeRect(layer)
   const logical = (box: DOMRect, element: Element) => {
     if (!rotated) return { top: box.top, bottom: box.bottom }
-    const app = element.closest<HTMLElement>('.app')
-    if (!app) return { top: box.top, bottom: box.bottom }
-    const appRect = nativeRect(app)
-    return { top: appRect.right - box.right, bottom: appRect.right - box.left }
+    const rotatedHost = element.closest<HTMLElement>('.mobile-watch[data-rotate-player][data-fullscreen]')
+    const coordinateHost = rotatedHost ?? element.closest<HTMLElement>('.app[data-fullscreen]')
+    if (!coordinateHost) return { top: box.top, bottom: box.bottom }
+    const hostRect = nativeRect(coordinateHost)
+    return { top: hostRect.right - box.right, bottom: hostRect.right - box.left }
   }
   const noticeBounds = logical(noticeRect, notice)
   const layerBounds = logical(layerRect, layer)

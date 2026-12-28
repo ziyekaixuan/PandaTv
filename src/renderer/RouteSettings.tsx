@@ -35,6 +35,9 @@ export const RouteSettings = memo(function RouteSettings() {
   const drpy = window.panda.drpy
   const tvBoxEnabled = Boolean(routes.add)
   const [open, setOpen] = useState(false)
+  // On mobile the first read also loads both route modules and their manifests.
+  // Keep the snapshots through subsequent opens of the same settings page.
+  const [requested, setRequested] = useState(() => !isMobilePlatform(window.panda.app.platform))
   const [view, setView] = useState<RouteView>({ kind: 'list' })
   const [updated, setUpdated] = useState<CustomRoutesSnapshot>()
   const [drpyUpdated, setDrpyUpdated] = useState<DrpyRoutesSnapshot>()
@@ -42,8 +45,8 @@ export const RouteSettings = memo(function RouteSettings() {
   const [error, setError] = useState('')
   const heading = useRef<HTMLHeadingElement>(null)
   const body = useRef<HTMLDivElement>(null)
-  const initial = useRemote(() => routes.get(), [])
-  const initialDrpy = useRemote(() => drpy.get(), [])
+  const initial = useRemote(() => requested ? routes.get() : Promise.resolve(undefined), [requested])
+  const initialDrpy = useRemote(() => requested ? drpy.get() : Promise.resolve(undefined), [requested])
   const snapshot = updated ?? initial.data
   const drpySnapshot = drpyUpdated ?? initialDrpy.data
   const selected = 'id' in view ? snapshot?.routes.find(route => route.id === view.id) : undefined
@@ -148,7 +151,10 @@ export const RouteSettings = memo(function RouteSettings() {
       back()
       return
     }
-    if (next) navigate({ kind: 'list' })
+    if (next) {
+      setRequested(true)
+      navigate({ kind: 'list' })
+    }
     setOpen(next)
   }} disablePointerDismissal>
     <div className="setrow">

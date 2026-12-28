@@ -4,6 +4,7 @@ import app.panda.tv.data.*
 import app.panda.tv.model.ChannelQuery
 import app.panda.tv.model.Json
 import app.panda.tv.model.MediaType
+import app.panda.tv.model.Shelf
 import app.panda.tv.net.PublicResponse
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -16,6 +17,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLDecoder
+import java.util.concurrent.CopyOnWriteArrayList
 
 class HomeAndUpdatesTest {
     @get:Rule val temporaryFolder = TemporaryFolder()
@@ -58,6 +60,82 @@ class HomeAndUpdatesTest {
         val feed = homeSource(CompletableDeferred(Unit), missingMovies = true).home()
         assertTrue(feed.shelves.any { it.id == "hot-tv" })
         assertFalse(feed.shelves.any { it.id == "new-movie" })
+    }
+
+    @Test fun animeKeepsGenreFiltersAndTheirResults() = runBlocking {
+        for (tags in listOf(listOf("动漫", "百合"), listOf("动画 BL"), listOf("动漫,同性"))) {
+            val item = Normalize.normalize(mapOf("id" to "46", "title" to "动画作品", "type" to "tv", "tags" to tags))!!.item
+            assertFalse(item.hideFromRecommendations)
+        }
+        val data = DoubanDataSource(fetcher = MetadataFetcher { _, _ ->
+            HttpReply(200, """{"items":[{"id":"45","title":"动画作品","genres":["动画","同性"],"tags":["百合","耽美"]}]}""")
+        })
+        for (genre in listOf("百合", "耽美")) {
+            assertTrue(genre in data.filters(MediaType.ANIME).genres)
+            val page = data.channel(MediaType.ANIME, ChannelQuery(genres = setOf(genre)))
+            assertEquals("db-45", page.items.single().id)
+        }
+    }
+
+    @Test fun genreTagsHideRecommendationsWithoutBlockingSearchOrDetail() = runBlocking {
+        val marked = mapOf("id" to "42", "type" to "tv", "title" to "在途", "genres" to listOf("剧情", "同性"),
+            "cover_url" to "https://img1.doubanio.com/view/42.jpg")
+        val plain = marked + mapOf("id" to "43", "title" to "对照", "genres" to listOf("剧情"))
+        val offsets = CopyOnWriteArrayList<String>()
+        val data = DoubanDataSource(homeRetryMs = emptyList(), fetcher = MetadataFetcher { raw, _ ->
+            val uri = URI(raw)
+            val path = uri.path
+            val body = when {
+                path.endsWith("/search/movie") -> mapOf("items" to listOf(marked))
+                path.endsWith("/tv/42") -> marked + ("genres" to emptyList<String>())
+                path.endsWith("/recommendations") -> listOf(marked + ("genres" to emptyList<String>()))
+                "/subject_collection/" in path -> mapOf("subject_collection_items" to listOf(marked, plain))
+                path.endsWith("/tv/recommend") && uri.query.substringAfter("tags=").substringBefore('&') == "电视剧,剧情" -> {
+                    val start = uri.query.substringAfter("start=").substringBefore('&')
+                    offsets.add(start)
+                    val items = if (start == "0") (100..129).map { id ->
+                        marked + mapOf("id" to id.toString(), "title" to "其他剧集$id")
+                    } else listOf(marked, plain)
+                    mapOf("items" to items, "count" to 30, "total" to 32)
+                }
+                else -> mapOf("items" to listOf(marked, plain), "photos" to emptyList<Any>())
+            }
+            HttpReply(200, Json.stringify(body))
+        })
+
+        val query = ChannelQuery(genres = setOf("剧情"))
+        val first = data.channel(MediaType.TV, query)
+        assertTrue(first.items.isEmpty())
+        assertEquals(listOf("0"), offsets.toList())
+        val second = data.channel(MediaType.TV, query, requireNotNull(first.next))
+        assertEquals(listOf("db-43"), second.items.map { it.id })
+        assertEquals(listOf("0", "30"), offsets.toList())
+        assertNull(second.next)
+
+        val feed = data.home()
+        assertTrue(feed.hero.any { it.id == "db-43" })
+        assertFalse(feed.toString().contains("在途"))
+        assertTrue(feed.shelves.filterIsInstance<Shelf.RankShelf>().isNotEmpty())
+        assertEquals("db-43", data.channelPreview(MediaType.TV)?.id)
+        assertEquals(listOf("db-42"), data.search("在途").map { it.id })
+        assertTrue(data.subject("db-42").hideFromRecommendations)
+        assertTrue(data.related("db-43").isEmpty())
+        assertEquals(listOf("db-42"), data.byIds(listOf("db-42")).map { it.id })
+    }
+
+    @Test fun fullyFilteredFallbackChartDoesNotFetchAnotherCollection() = runBlocking {
+        val collections = CopyOnWriteArrayList<String>()
+        val data = DoubanDataSource(fetcher = MetadataFetcher { raw, _ ->
+            val path = URI(raw).path
+            if (path.endsWith("/recommend")) return@MetadataFetcher HttpReply(503, "{}")
+            collections.add(path)
+            val row = mapOf("id" to "42", "type" to "movie", "title" to "在途", "tags" to listOf("BL"))
+            HttpReply(200, Json.stringify(mapOf("subject_collection_items" to listOf(row))))
+        })
+        val page = data.channel(MediaType.MOVIE, ChannelQuery())
+        assertTrue(page.items.isEmpty())
+        assertNull(page.next)
+        assertEquals(listOf("/rexxar/api/v2/subject_collection/movie_hot_gaia/items"), collections.toList())
     }
 
     @Test fun heroUpgradesKnownPreviewsWithoutChangingOtherImagePaths() {

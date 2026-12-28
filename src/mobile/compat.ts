@@ -1,3 +1,5 @@
+import { AbortController as LegacyController, AbortSignal as LegacySignal } from 'abortcontroller-polyfill/dist/abortcontroller'
+
 // Vite lowers syntax, while dependencies still need missing WebView and Safari APIs.
 export function installMobileCompat(): void {
   if (typeof Node !== 'undefined' && typeof Node.prototype.getRootNode !== 'function') {
@@ -82,11 +84,27 @@ export function installMobileCompat(): void {
   }
 
   const scope = globalThis as typeof globalThis & { __pandaAbortFetchPatched?: boolean }
+  // Keep both constructors in the entry module. Older WebViews can start
+  // the app without the separate DOM polyfill script having installed them.
+  const needsController = typeof scope.AbortController !== 'function' || typeof scope.AbortSignal !== 'function'
+  if (needsController) {
+    scope.AbortController = LegacyController
+    scope.AbortSignal = LegacySignal
+  }
+  if (typeof scope.AbortSignal.prototype.throwIfAborted !== 'function') {
+    Object.defineProperty(scope.AbortSignal.prototype, 'throwIfAborted', {
+      configurable: true,
+      writable: true,
+      value(this: AbortSignal) {
+        if (this.aborted) throw this.reason ?? new DOMException('Aborted', 'AbortError')
+      },
+    })
+  }
   const nativeRequest = typeof scope.Request === 'function' ? scope.Request : undefined
   if (
     typeof scope.fetch === 'function'
     && !scope.__pandaAbortFetchPatched
-    && (!nativeRequest || !Object.prototype.hasOwnProperty.call(nativeRequest.prototype, 'signal'))
+    && (needsController || !nativeRequest || !Object.prototype.hasOwnProperty.call(nativeRequest.prototype, 'signal'))
   ) {
     scope.__pandaAbortFetchPatched = true
     const nativeFetch = scope.fetch.bind(scope)

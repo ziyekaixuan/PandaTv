@@ -79,7 +79,7 @@ internal class DanmuView(
     }
     private var controlsVisible = true
     private var laneCount = 0
-    private var current: Pair<String, Int>? = null
+    private var current: Triple<String, Int, String?>? = null
     private var query: Map<String, Any?> = emptyMap()
     private var buffer = DanmuBuffer()
     private var positionMs = 0L
@@ -182,7 +182,8 @@ internal class DanmuView(
     fun load(item: MediaItem, episode: Int, retry: Boolean = false) {
         if (mode == DanmuMode.OFF) return
         prepare()
-        val key = item.id to episode
+        val episodeTitle = (item.danmuTitles ?: item.episodeTitles)?.getOrNull(episode - 1)?.trim()?.takeIf { it.isNotEmpty() }
+        val key = Triple(item.id, episode, episodeTitle)
         if (current == key && !retry) {
             updatePosition(player()?.currentPosition ?: 0L)
             return
@@ -192,7 +193,7 @@ internal class DanmuView(
         query = mapOf(
             "workId" to item.id, "title" to item.title, "originalTitle" to item.originalTitle,
             "type" to item.type.wire, "year" to item.year, "episode" to episode,
-            "episodeTitle" to item.episodeTitles?.getOrNull(episode - 1),
+            "episodeTitle" to episodeTitle,
         ).filterValues { it != null }
         updatePosition(player()?.currentPosition ?: 0L, forceSync = true)
     }

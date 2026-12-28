@@ -9,7 +9,7 @@ import { isMp4Head } from './media-head'
 import { filterPlaylist } from './filter'
 import { hlsDuration, mp4Duration } from './duration'
 import {
-  catalogueCredits, classifySourceType, hasEpisodeNumber, matchedLines, matchRecord, parseLines, runOf, titleKey, workTerms,
+  catalogueCredits, classifySourceType, matchedLines, matchRecord, numbering, parseLines, runOf, titleKey, uniqueNumberedEpisode, workTerms,
   type Episode, type Line, type PlaySource, type RawVod, type SourceRules, type WorkHints,
 } from '../../shared/playback-rules'
 import { EMPTY_SOURCE_RULES } from '../../shared/source-rules'
@@ -32,7 +32,7 @@ import { episodeCatalogueNumbers, episodeCatalogueReference } from '../../shared
 import { matchesPlaybackLine, playbackLineKey, playbackSourceChoices, playbackSourceKey } from '../../shared/playback-sources'
 
 export {
-  classifySourceType, episodeRange, matchesItem, matchRecord, normalizedTitle, parseLines, runOf, searchTerms, titleKey, workTerms,
+  classifySourceType, episodeRange, matchesItem, matchRecord, normalizedTitle, numbering, parseLines, runOf, searchTerms, titleKey, workTerms,
   type Episode, type EpisodeRange, type Line, type RecordMatch, type TitleKey, type WorkHints,
 } from '../../shared/playback-rules'
 
@@ -119,29 +119,6 @@ interface ServiceOptions {
   health?: SourceHealthStore
   routes?: PlaybackRouteSource
   spiders?: LocalSpiders
-}
-
-const COUNTER = /^(?:第)?\d{1,4}(?:集|期|话|回)?$|^(?:EP|E)\d+$/i
-/**
- * Episode number → entry. Titles are trusted as numbers only when every entry is
- * numbered, unique and in a plausible range; dated variety issues ("20241019"),
- * mixed lists and unnamed entries are addressed by position instead.
- * `titled` marks a positional list whose every entry has a name of its own (dated issues,
- * named parts): such a list says what each position is. One that mixes counters with other
- * entries ("第12集", "特别篇01") is only an order.
- */
-const numberingCache = new WeakMap<Line, { byNumber: Map<number, Episode>; numeric: boolean; titled: boolean; count: number }>()
-export function numbering(line: Line) {
-  const cached = numberingCache.get(line)
-  if (cached) return cached
-  const numbers = line.episodes.map(e => e.number)
-  const numeric = line.episodes.every(e => hasEpisodeNumber(e, numbers.length)) && new Set(numbers).size === numbers.length
-  const byNumber = new Map(line.episodes.map((episode, index) => [numeric ? episode.number! : index + 1, episode]))
-  const titles = line.episodes.map(e => e.title)
-  const titled = !numeric && new Set(titles).size === titles.length && titles.every(title => title && !COUNTER.test(title))
-  const result = { byNumber, numeric, titled, count: Math.max(0, ...byNumber.keys()) }
-  numberingCache.set(line, result)
-  return result
 }
 
 interface Issue { date?: string; rest: string }
@@ -277,7 +254,7 @@ export class PlaybackService {
     const rules = await (this.options.loadSuggestionRules?.() ?? this.loadDefaultRules())
     signal.throwIfAborted()
     if (pool) checkRoutePool(pool)
-    const credits = await catalogueCredits(rules.sources, query, async url => (await getText(url, { signal })).text)
+    const credits = await catalogueCredits(rules.sources, query, async (url, request) => (await getText(url, { signal: request })).text, signal)
     if (pool) checkRoutePool(pool)
     return credits
   }
@@ -352,7 +329,7 @@ export class PlaybackService {
     const catalogue = await this.candidates(item, hints, pool)
     checkRoutePool(pool)
     const availabilityOf = (entries: Candidate[], pending: boolean) =>
-      entries.length ? this.catalogueAvailability(entries, single, hints.totalEpisodes, pending) : {}
+      entries.length ? this.catalogueAvailability(entries, single, item.type, hints.totalEpisodes, pending) : {}
     let available = availabilityOf(catalogue.items, Boolean(catalogue.complete))
     const incomplete = () => episodeKey ? !available.episodeKeys?.includes(episodeKey)
       : preferredEpisode !== undefined ? episodeToPlay(available, preferredEpisode) !== preferredEpisode
@@ -368,12 +345,17 @@ export class PlaybackService {
     return available
   }
 
-  private catalogueAvailability(candidates: Candidate[], single: boolean, totalEpisodes?: number, pending = false): Availability {
+  private catalogueAvailability(candidates: Candidate[], single: boolean, type: MediaItem['type'], totalEpisodes?: number, pending = false): Availability {
     const line = this.primary(candidates)
     if (!line) throw new Error(extra.sourceUnavailable)
     const plan = numbering(line)
     if (single) return {}
-    if (!plan.numeric) return { episodeKeys: positionalKeys(line), ...(plan.count > 0 ? { episodes: plan.count } : {}), ...(plan.titled ? { episodeTitles: line.episodes.map(e => e.title) } : {}) }
+    if (!plan.numeric) {
+      const result: Availability = { episodeKeys: positionalKeys(line), episodes: plan.count || undefined }
+      if (plan.titled) result.episodeTitles = line.episodes.map(e => e.title)
+      else if (type === 'variety') result.danmuTitles = line.episodes.map(e => e.title)
+      return result
+    }
     const numbers = episodeCatalogueNumbers(candidates, totalEpisodes, pending)
     const count = Math.max(0, ...numbers)
     return { episodes: count || undefined, ...(numbers.length < count ? { episodeNumbers: numbers } : {}) }
@@ -521,14 +503,11 @@ export class PlaybackService {
     const plan = primary && numbering(primary)
     const wanted = plan?.byNumber.get(episode)
     return candidates.flatMap(c => c.lines.flatMap(line => {
-      const other = numbering(line)
-      // A film is its first entry on any line. Otherwise numbered lines agree by number, and a
-      // positional line is only interchangeable where it lists the same issue (see sameIssue).
       let target: Episode | undefined
       if (single) target = episode === 1 ? line.episodes[0] : undefined
-      else if (plan?.numeric) target = other.numeric ? other.byNumber.get(episode) : undefined
+      else if (plan?.numeric) target = uniqueNumberedEpisode(line, episode)
       else if (line === primary) target = wanted
-      else if (primary && wanted && !other.numeric) {
+      else if (primary && wanted && !numbering(line).numeric) {
         const key = episodeKey ?? positionalKeys(primary)[episode - 1]!
         const index = positionalKeys(line).indexOf(key)
         target = index >= 0 ? line.episodes[index] : sameIssue(wanted, primary, line)

@@ -98,6 +98,9 @@ android {
     }
 
     buildTypes {
+        if (providers.gradleProperty("pandaQa").isPresent) {
+            getByName("debug") { applicationIdSuffix = ".qa" }
+        }
         getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true

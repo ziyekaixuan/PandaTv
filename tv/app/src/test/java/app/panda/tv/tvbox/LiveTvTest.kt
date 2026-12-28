@@ -19,9 +19,10 @@ class LiveTvTest {
         fun load() = LiveSourceStore(file, builtIn = CctvChannels.source)
         assertEquals(CctvChannels.source, load().get().activeSource())
         val channels = CctvChannels.playlist.channels
-        assertEquals((1..17).toList(), channels.map { it.number })
+        assertEquals((1..17).map { "cctv-$it" }, channels.take(17).map { it.id })
+        assertEquals((1..channels.size).toList(), channels.map { it.number })
         assertEquals(channels.size, channels.distinctBy { it.id }.size)
-        assertTrue(channels.all { it.lines.isNotEmpty() && it.lines.all { line -> line.url.endsWith(".m3u8") } })
+        assertTrue(channels.all { it.lines.isNotEmpty() && it.lines.all { line -> line.url.endsWith(".m3u8") || line.forceHls } })
         val imported = LiveSourceStore(file).upsertSource("收藏", "https://example.org/test.m3u", channelCount = 3)
         val upgraded = load()
         assertEquals(imported, upgraded.get().activeSource())
@@ -33,6 +34,30 @@ class LiveTvTest {
         assertTrue(runCatching { upgraded.deleteSource(CctvChannels.ID) }.isFailure)
         upgraded.deleteSource(imported.id)
         assertEquals(listOf(CctvChannels.source), load().get().sources)
+    }
+
+    @Test fun `bundled satellite and 4K channels preserve line quality and stay out of numbered CCTV schedules`() {
+        val playlist = CctvChannels.playlist
+        val byName = playlist.channels.associateBy { it.name }
+        assertEquals(playlist.channelCount, byName.size)
+        assertEquals(17, CctvChannels.guideIds.size)
+        assertTrue(playlist.channels.take(17).all { LiveGuide.station(it) == it.tvgId && it.tvgId.isNotBlank() })
+        assertTrue(playlist.channels.drop(17).none { LiveGuide.available(it) })
+        for (name in listOf("CCTV-4K", "CCTV-8K")) {
+            assertEquals("1080p", byName.getValue(name).lines.first().label)
+        }
+        for (name in listOf("北京卫视", "湖南卫视", "浙江卫视", "东方卫视")) {
+            assertEquals("卫视频道", byName.getValue(name).group)
+        }
+        for (name in listOf("江苏卫视", "贵州卫视", "河北 4K", "苏州 4K")) {
+            val channel = byName.getValue(name)
+            assertEquals("地方 4K", channel.group)
+            assertEquals("4K", channel.lines.first().label)
+        }
+        assertEquals(listOf("4K", "1080p"), byName.getValue("贵州卫视").lines.map { it.label })
+        val cached = LivePlaylistParser.fromCacheJson(LivePlaylistParser.toCacheJson(playlist))!!
+        assertEquals(playlist, cached)
+        assertTrue(cached.channels.single { it.name == "江苏卫视" }.lines.first().forceHls)
     }
 
     @get:Rule

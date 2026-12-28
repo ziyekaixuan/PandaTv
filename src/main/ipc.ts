@@ -2,7 +2,7 @@ import type { ChannelQuery, MediaType, Quality } from '../contract/types'
 import { QUALITIES, SEARCH_QUERY_MAX } from '../contract/constants'
 import { t } from '../contract/copy'
 import type { RpcResult } from '../shared/rpc'
-import type { StateAction } from '../shared/api'
+import type { SearchResults, StateAction } from '../shared/api'
 import { extra } from '../copy.extra'
 import { CLOUD_DRIVE_PROVIDERS, type CloudDriveProvider } from '../shared/cloud-drives'
 import type { SpiderReview } from '../shared/local-spiders'
@@ -37,6 +37,7 @@ export interface Services {
   user: () => UserStore
   changed: () => void
   libraryRequests?: Map<string, AbortController>
+  searchPreview?: (request: string, results: SearchResults) => void
   danmuStarts?: Map<string, AbortController>
   recovery?: () => import('../shared/api').StateRecovery
   recover?: (restoreBackup: boolean) => import('../contract/types').UserState
@@ -238,7 +239,9 @@ async function invokeDataImpl(method: string, args: unknown[], services: Service
     }
     case 'data.search':
     case 'data.searchResults': {
-      const result = await data.searchResults(string(args[0]), (query, signal) => playback.findCredits(query, signal))
+      const request = method === 'data.searchResults' && args[1] !== undefined ? string(args[1], 64) : undefined
+      const result = await data.searchResults(string(args[0]), (query, signal) => playback.findCredits(query, signal),
+        request ? results => services.searchPreview?.(request, results) : undefined)
       return method === 'data.search' ? result.items : result
     }
     case 'data.titleHints': return data.titleHints(string(args[0]))

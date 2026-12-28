@@ -1,0 +1,18 @@
+{
+  "maxInstances": 3,
+  "profiles": {
+    "tv": {
+      "instanceIndex": "6"
+    },
+    "mobile": {
+      "androidVersion": "12",
+      "resolution": { "width": 1080, "height": 1920, "dpi": 480 },
+      "instanceIndex": "7"
+    },
+    "hd": {
+      "androidVersion": "15",
+      "resolution": { "width": 2560, "height": 1440, "dpi": 360 },
+      "instanceIndex": "8"
+    }
+  }
+}

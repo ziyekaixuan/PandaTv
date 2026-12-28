@@ -212,6 +212,10 @@
   .app:not([data-mobile]) .danmu-pop {
     bottom: calc(100% + var(--sp-6));
     max-height: min(680px, calc(100vh - var(--bar-h) - 108px));
+    /* Large blurred shadows and video backdrops stall rasterization at high zoom. */
+    background: var(--c-raised);
+    box-shadow: none;
+    backdrop-filter: none;
   }
 
   @media (max-width: 860px) {

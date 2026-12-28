@@ -33,11 +33,25 @@ import { evaluateSwitch, isUnavailable, markUnavailableOnce } from '../src/share
 import { durationVerdict, pickOffsets, similarity, windowSearch } from '../src/shared/rules/alignment';
 
 const root = resolve(process.cwd());
+const check = process.argv.includes('--check');
+
+function exportText(path: string, content: string) {
+  if (check) {
+    // Git may check out generated text as CRLF on Windows.
+    if (readFileSync(path, 'utf8').replace(/\r\n/g, '\n') !== content.replace(/\r\n/g, '\n')) {
+      throw new Error(`Stale TV output: ${path}. Run node scripts/export-tv-vectors.mjs and review the diff.`);
+    }
+    return;
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content, 'utf8');
+}
+
 const initialsDictionary = JSON.parse(readFileSync(resolve(root, 'resources/search-initials.json'), 'utf8')) as InitialsDictionary;
 const titleVocabulary = readFileSync(resolve(root, 'resources/search-titles.tsv'), 'utf8');
 const titleIndex = new TitleSearchIndex(initialsDictionary, titleVocabulary);
 for (const name of ['search-initials.json', 'search-titles.tsv', 'LICENSE-pinyin-pro.txt', 'rule-calibration.json']) {
-  writeFileSync(resolve(root, 'tv/app/src/main/assets', name), readFileSync(resolve(root, 'resources', name)));
+  exportText(resolve(root, 'tv/app/src/main/assets', name), readFileSync(resolve(root, 'resources', name), 'utf8'));
 }
 const rulesConfig = loadSourceRules(resolve(root, 'resources/play-sources.json'));
 const sourceOf = (key: string) => rulesConfig.sources.find(s => s.key === key)!;
@@ -590,6 +604,5 @@ const vectors = {
 };
 
 const outPath = resolve(root, 'tv/app/src/test/resources/golden-vectors.json');
-mkdirSync(dirname(outPath), { recursive: true });
-writeFileSync(outPath, JSON.stringify(vectors, null, 2), 'utf8');
-console.log('Wrote golden-vectors.json bytes:', readFileSync(outPath).length);
+exportText(outPath, JSON.stringify(vectors, null, 2));
+console.log(check ? 'Verified TV assets and golden vectors' : 'Wrote TV assets and golden vectors');

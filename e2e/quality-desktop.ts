@@ -1,16 +1,14 @@
-import { _electron, expect, type ElectronApplication, type Page } from '@playwright/test'
+import { _electron, expect, type ElectronApplication, type Page, type TestInfo } from '@playwright/test'
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { fixtureSourceRules, qualityNetwork } from './quality-network'
+import { createTempRun } from '../scripts/temp-manager.cjs'
+import { installPerformanceProbe } from './quality-performance'
 
-let fixtureRunSeq = 0
-export async function fixtureDesktop(label: string) {
-  const dir = resolve('.tmp/quality-fixtures/runs', `${label}-${Date.now()}-${process.pid}-${++fixtureRunSeq}`)
-  mkdirSync(dir, { recursive: true })
-  const network = await qualityNetwork()
+function fixtureLaunchOptions(dir: string, origin: string) {
   const env: Record<string, string> = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined))
   delete env.ELECTRON_RUN_AS_NODE
   delete env.PANDA_SOURCE_CONFIG
@@ -18,7 +16,7 @@ export async function fixtureDesktop(label: string) {
   mkdirSync(env.PANDA_USER_DATA_DIR, { recursive: true })
   writeFileSync(join(env.PANDA_USER_DATA_DIR, 'drpy-routes-v1.json'),
     JSON.stringify({ version: 1, enabled: false, disabledSites: [], groups: [] }))
-  env.PANDA_E2E_NETWORK_ORIGIN = network.origin
+  env.PANDA_E2E_NETWORK_ORIGIN = origin
   delete env.NODE_OPTIONS
   delete env.ELECTRON_RENDERER_URL
   delete env.PANDA_UPDATE_URL
@@ -35,24 +33,30 @@ export async function fixtureDesktop(label: string) {
     writeFileSync(join(wrapper, 'package.json'), JSON.stringify({ name: 'panda-quality-fixture', version: '1.1.4', main: 'bootstrap.cjs' }))
     writeFileSync(join(wrapper, 'bootstrap.cjs'), `require(${JSON.stringify(resolve('e2e/network-boundary.cjs'))}); require(${JSON.stringify(resolve('out/main/index.js'))});`)
   }
-  let app!: ElectronApplication
   const audioArgs = process.env.PANDA_E2E_SILENT_OUTPUT === '2' ? ['--disable-audio-output'] : process.env.PANDA_E2E_SILENT_OUTPUT === '1' ? ['--mute-audio'] : []
   const extraArgs = (process.env.PANDA_E2E_EXTRA_ARGS ?? '').split(/\s+/).filter(Boolean)
-  try {
-    app = await _electron.launch({ executablePath, args: [...extraArgs, ...audioArgs, ...(executablePath ? [] : [wrapper])], env, cwd: process.cwd(), timeout: 30000 })
-    if (executablePath) await app.evaluate((_, boundary) => {
-      if (!process.mainModule?.require) throw new Error('Packaged main process does not expose its CommonJS module loader')
-      process.mainModule.require(boundary)
-    }, resolve('e2e/network-boundary.cjs'))
-  }
-  catch (error) {
-    if (app) await app.close().catch(() => {})
-    await network.close(); throw error
-  }
-  if (!await app.evaluate(() => process.env.PANDA_E2E_BOUNDARY_LOADED === 'true')) {
-    await app.close(); await network.close(); throw new Error('The required network boundary was not loaded')
-  }
+  return { executablePath, args: [...extraArgs, ...audioArgs, ...(executablePath ? [] : [wrapper])], env, cwd: process.cwd(), timeout: 30000 }
+}
+
+export async function desktopTestWindow(app: ElectronApplication) {
   const page = await app.firstWindow()
+  if (process.platform === 'win32' && process.env.PANDA_E2E_HIDE_WINDOW === '1') {
+    // Windows can deliver only one compositor frame per second to a hidden
+    // window even with backgroundThrottling off. Keep drawing without taking
+    // focus, intercepting desktop clicks or displaying a taskbar button.
+    await app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows()[0]
+      win.setSkipTaskbar(true)
+      win.setIgnoreMouseEvents(true)
+      win.setOpacity(0)
+      win.showInactive()
+    })
+  }
+  return page
+}
+
+async function observeDesktop(app: ElectronApplication, dir: string, { executablePath, args }: ReturnType<typeof fixtureLaunchOptions>) {
+  const page = await desktopTestWindow(app)
   const errors: string[] = []
   const logs: Array<{ at: number; process: string; message: string }> = []
   app.on('console', message => logs.push({ at: Date.now(), process: 'main', message: message.text() }))
@@ -67,6 +71,7 @@ export async function fixtureDesktop(label: string) {
     }, true)
   })
   await page.locator('.topbar').waitFor()
+  await installPerformanceProbe(page)
   const runtime = await app.evaluate(({ app }) => ({ appPath: app.getAppPath(), executable: app.getPath('exe'), packaged: app.isPackaged, versions: process.versions }))
   expect(runtime.packaged).toBe(Boolean(executablePath))
   const applicationPath = executablePath ? runtime.appPath : process.cwd()
@@ -75,21 +80,59 @@ export async function fixtureDesktop(label: string) {
     ...runtime,
     executableSha256: createHash('sha256').update(readFileSync(runtime.executable)).digest('hex'),
     frontend: page.url(), main: join(applicationPath, 'out/main/index.js'), preload: join(applicationPath, 'out/preload/index.js'),
-    resources: join(applicationPath, 'resources'), audioOutput: audioArgs.length ? audioArgs[0] : 'default',
+    resources: join(applicationPath, 'resources'), audioOutput: args.find(arg => ['--disable-audio-output', '--mute-audio'].includes(arg)) ?? 'default',
     input: executablePath ? 'Controlled HTTP responses after startup; installed production main, preload and renderer' : 'Controlled HTTP responses; production main, preload and renderer',
   }, null, 2))
-  return { app, page, network, dir, errors, close: async () => {
-    try {
-      writeFileSync(join(dir, 'transport-calls.json'), JSON.stringify(network.calls, null, 2))
-      writeFileSync(join(dir, 'page-errors.json'), JSON.stringify(errors, null, 2))
-      writeFileSync(join(dir, 'runtime-logs.json'), JSON.stringify(logs, null, 2))
-      const events = await page.evaluate(() => (window as unknown as { qualityMediaEvents?: unknown }).qualityMediaEvents ?? [])
-      writeFileSync(join(dir, 'media-events.json'), JSON.stringify(events, null, 2))
-    } finally {
-      try { await app.close() } finally { await network.close() }
-    }
-  } }
+  return { page, errors, logs }
 }
+
+export async function fixtureDesktop(info: TestInfo) {
+  const run = createTempRun('quality-fixtures/runs', info.title.slice(0, 60))
+  const dir = run.path
+  // An Electron launch error can end the test before an attachment is sent.
+  info.annotations.push({ type: '_fixture-evidence', description: dir })
+  let app: ElectronApplication | undefined
+  let network: Awaited<ReturnType<typeof qualityNetwork>> | undefined
+  async function close(passed: boolean) {
+    const results = await Promise.allSettled([app?.close(), network?.close()])
+    const failure = results.find(result => result.status === 'rejected')
+    const success = passed && !failure
+    run.finalize({ success })
+    if (failure) throw failure.reason
+  }
+  try {
+    network = await qualityNetwork()
+    const options = fixtureLaunchOptions(dir, network.origin)
+    app = await _electron.launch(options)
+    if (options.executablePath) await app.evaluate((_, boundary) => {
+      if (!process.mainModule?.require) throw new Error('Packaged main process does not expose its CommonJS module loader')
+      process.mainModule.require(boundary)
+    }, resolve('e2e/network-boundary.cjs'))
+    if (!await app.evaluate(() => process.env.PANDA_E2E_BOUNDARY_LOADED === 'true')) {
+      throw new Error('The required network boundary was not loaded')
+    }
+    const { page, errors, logs } = await observeDesktop(app, dir, options)
+    const { calls } = network
+    async function finish(passed: boolean) {
+      let success = false
+      try {
+        writeFileSync(join(dir, 'transport-calls.json'), JSON.stringify(calls, null, 2))
+        writeFileSync(join(dir, 'page-errors.json'), JSON.stringify(errors, null, 2))
+        writeFileSync(join(dir, 'runtime-logs.json'), JSON.stringify(logs, null, 2))
+        const events = await page.evaluate(() => (window as unknown as { qualityMediaEvents?: unknown }).qualityMediaEvents ?? [])
+        writeFileSync(join(dir, 'media-events.json'), JSON.stringify(events, null, 2))
+        success = passed && errors.length === 0
+      } finally {
+        await close(success)
+      }
+    }
+    return { app, page, network, dir, errors, info, close: finish }
+  } catch (error) {
+    await close(false)
+    throw error
+  }
+}
+
 export async function resize(app: ElectronApplication, width: number, height: number, zoom = 1) {
   await app.evaluate(({ BrowserWindow }, values) => { const win = BrowserWindow.getAllWindows()[0]; win.setSize(values.width, values.height); win.webContents.setZoomFactor(values.zoom) }, { width, height, zoom })
 }
@@ -109,11 +152,16 @@ export async function openFixturePlayer(page: Page, id = 'db-2001', episode = 1)
 // pointer onto the control's box first: the resulting pointermove wakes the
 // overlay, and waiting for data-idle to clear avoids clicking the video layer
 // that sits under the paused overlay.
-export async function clickPlayerLocator(page: Page, control: ReturnType<Page['locator']>) {
+export async function hoverPlayerLocator(page: Page, control: ReturnType<Page['locator']>) {
   const box = await control.boundingBox()
   if (!box) throw new Error('Player control is not rendered')
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
   await page.waitForFunction(() => !document.querySelector('.player')?.hasAttribute('data-idle'))
+  await control.hover()
+}
+
+export async function clickPlayerLocator(page: Page, control: ReturnType<Page['locator']>) {
+  await hoverPlayerLocator(page, control)
   await control.click()
 }
 

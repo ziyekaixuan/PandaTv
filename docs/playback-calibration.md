@@ -4,18 +4,23 @@
 
 `window.panda.sources.metrics()` 读取服务端观测。桌面 renderer 的观测可从 `performance.getEntriesByName('panda.playback')` 读取；移动端的服务和 renderer 共用同一份缓冲。健康统计通过 `sources.health()` 获取。对于复用用户目录的样本，开始前保留 `healthBefore`，结束时保留 `health`，汇总只使用两者之差。
 
-可复现流程：
+本地采样时用 `PANDA_KEEP_TEST_ARTIFACTS=1` 保留成功用例的运行目录。首次运行桌面夹具前先执行 `npm run test:media`，环境准备和清理命令见[测试指南](testing.md)。
 
 ```sh
 npm run build
 npm run build:mobile
 npm run test:e2e:fixture
-npm run test:e2e:mobile
-npm run test:e2e
+PANDA_KEEP_TEST_ARTIFACTS=1 npm run test:e2e:mobile
+PANDA_KEEP_TEST_ARTIFACTS=1 npm run test:e2e
 node scripts/playback-metrics.mjs .tmp/calibration.json SAMPLE.json ...
 ```
 
-真实桌面测试把样本写到 `.tmp/quality-live/<run>/playback-metrics.json`，使用独立用户目录。移动浏览器测试把样本写到 `.tmp/playback-samples/<browser>/`，文件名包含重复轮次、重试次数和时间戳，并作为测试附件保留，避免后续轮次覆盖失败样本；网络边界使用离线夹具。汇总按平台、设备、网络和 `fixture/live` 分组，提供各阶段 p50/p95、候选可播放率、换源成功率、拒绝原因、播放/卡顿时长及已知偏移的误差。取消的候选和换源不计入成功率分母；格式分布保留在各阶段。
+将 `SAMPLE.json ...` 替换为要汇总的一个或多个样本路径。每次运行都有独立的 `<run>` 目录。
+
+- 桌面真实网络测试使用独立用户目录，样本为 `.tmp/quality-live/<run>/playback-metrics.json`。
+- 移动浏览器使用离线夹具，采集到的指标会附在 `playback-metrics` 测试附件中。失败、CI 或显式保留时，样本另存为 `.tmp/playback-samples/<run>/playback-metrics.json`。项目、重复轮次和重试次数见 JSON 中的 `test.project`、`test.repeat` 和 `test.retry`。
+
+汇总按平台、设备、网络和 `fixture/live` 分组，提供各阶段 p50/p95、候选可播放率、换源成功率、拒绝原因、播放/卡顿时长及已知偏移的误差。取消的候选和换源不计入成功率分母；格式分布保留在各阶段。
 
 候选可播放率使用已完成的探测失败与首段成功/失败结果；准备成功但首段尚未完成或被取消的候选不计入分母。汇总保留候选和换源的有效尝试数，便于判断样本量。
 

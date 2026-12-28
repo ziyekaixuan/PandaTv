@@ -1,7 +1,8 @@
-import type { MediaItem, MediaType, Quality } from '../contract/types'
+import type { CatalogueIdentity, MediaItem, MediaType, Quality } from '../contract/types'
 import { adultShelf } from '../main/adult'
 import { REGIONS, REGION_GROUPS } from '../main/data/taxonomy'
 import { sha256Hex } from './hash'
+import { deadline } from './request-deadline'
 import { tvBoxEpisodeNumber } from './tvbox-episodes'
 
 export interface PlaySource {
@@ -25,6 +26,8 @@ export interface SourceRules {
 
 export interface RawVod {
   vod_actor?: string
+  vod_class?: string
+  vod_tag?: string
   vod_douban_id?: number | string
   vod_id?: string | number
   vod_name?: string
@@ -72,27 +75,109 @@ export function normalizedTitle(raw: string): string {
   return squash(raw).replace(LANGUAGE, '')
 }
 
-/** Bounded secondary discovery for submitted titles missing from the metadata index. */
-export async function catalogueCredits(sources: PlaySource[], query: string, read: (url: URL) => Promise<string>) {
+function catalogueId(title: string, year: string | number) {
+  return 'vod-' + sha256Hex(title + '\n' + year).slice(0, 24)
+}
+
+export function catalogueIdentity(id: string, value: unknown): CatalogueIdentity | undefined {
+  if (!value || typeof value !== 'object') return
+  const { title, year, catalogueFallback, hideFromRecommendations } = value as Partial<MediaItem>
+  const fallback = catalogueFallback === true && /^db-[1-9]\d{0,15}$/.test(id)
+  if (!fallback && !id.startsWith('vod-')) return
+  if (typeof title !== 'string' || title.length > 300 || !title.trim() || adultShelf(title) ||
+    typeof year !== 'number' || !Number.isInteger(year) || year < 1900 || year > 2099) return
+  const key = normalizedTitle(title)
+  if (!key || (!fallback && catalogueId(key, year) !== id)) return
+  return { title: title.trim(), year, ...(fallback && { catalogueFallback: true }),
+    ...(hideFromRecommendations === true && { hideFromRecommendations: true }) }
+}
+
+export interface CatalogueCredit {
+  id: string
+  name: string
+  series?: { title: string; year: number; genres: string[]; cast: string[]; hostCount?: number }
+}
+
+/** A single catalogue may suggest an actor. A missing series needs independent confirmation. */
+export async function catalogueCredits(sources: PlaySource[], query: string, read: (url: URL, signal: AbortSignal) => Promise<string>, signal?: AbortSignal): Promise<CatalogueCredit[]> {
   const title = normalizedTitle(query)
-  if (!title) return []
-  const replies = await Promise.allSettled(sources.filter(source => source.enabled).slice(0, 2).map(async source => {
+  if (!title || signal?.aborted) return []
+  const enabled = sources.filter(source => source.enabled)
+  const restricted = new Set<string>()
+  let blockedTitle = false
+  let replied = false
+  const readSource = async (source: PlaySource, request: AbortSignal) => {
     const url = new URL(source.api)
     url.searchParams.set('ac', 'detail')
     url.searchParams.set('wd', query)
     url.searchParams.set('pg', '1')
-    const payload = JSON.parse(await read(url)) as { list?: RawVod[] }
+    const payload = JSON.parse(await read(url, request)) as { list?: RawVod[] }
     if (!Array.isArray(payload.list)) return []
+    replied = true
     return payload.list.slice(0, 30).flatMap(entry => {
-      if (!entry || typeof entry.vod_name !== 'string' || normalizedTitle(entry.vod_name) !== title ||
-        source.excludedRecordIds?.includes(String(entry.vod_id)) || adultShelf(String(entry.type_name ?? ''))) return []
-      const id = String(entry.vod_douban_id ?? '')
-      if (!/^[1-9]\d{0,15}$/.test(id) || typeof entry.vod_actor !== 'string') return []
-      return entry.vod_actor.split(/[,，、/|]/).slice(0, 3).map(name => name.trim())
-        .filter(name => name.length >= 2 && name.length <= 100).map(name => ({ id: 'db-' + id, name }))
+      if (typeof entry?.vod_name !== 'string' || source.excludedRecordIds?.includes(String(entry.vod_id))) return []
+      const name = entry.vod_name.trim()
+      const shelf = String(entry.type_name ?? '')
+      const tags = [entry.vod_class, entry.vod_tag].filter(value => typeof value === 'string').join(',')
+      const year = String(entry.vod_year ?? '').trim()
+      const dated = /^(?:19|20)\d{2}$/.test(year)
+      const plain = normalizedTitle(name)
+      const matches = plain === title || (dated && plain === title + year)
+      if (adultShelf(shelf) || adultShelf(tags) || adultShelf(name)) {
+        if (entry.vod_douban_id) restricted.add('db-' + entry.vod_douban_id)
+        if (matches) blockedTitle = true
+        return []
+      }
+      if (!matches || NOT_FEATURE.test(name + ' ' + shelf)) return []
+      const rawId = String(entry.vod_douban_id ?? '')
+      if (!/^(?:0|[1-9]\d{0,15})?$/.test(rawId)) return []
+      const id = rawId && rawId !== '0' ? 'db-' + rawId : undefined
+      const cast = typeof entry.vod_actor !== 'string' ? [] : entry.vod_actor.split(/[,，、/|]/).slice(0, 3)
+        .map(actor => actor.trim()).filter(actor => actor.length >= 2 && actor.length <= 100)
+      const genres = tags.split(/[\s,，、/|]+/).filter(tag => /^(?:[\u3400-\u9fff]{2,8}|BL|GL)$/i.test(tag))
+      const tv = dated && classifySourceType(shelf) === 'tv'
+      return [{ host: url.hostname, id, name, year, tv, cast, genres, exact: plain === title }]
     })
-  }))
-  return replies.flatMap(reply => reply.status === 'fulfilled' ? reply.value : [])
+  }
+  const batch = async (group: PlaySource[], timeout: number) => {
+    // Leave time for the remaining sources even when one request hangs.
+    const round = deadline(signal, timeout)
+    try {
+      const replies = await Promise.allSettled(group.map(source => readSource(source, round.signal)))
+      return replies.flatMap(reply => reply.status === 'fulfilled' ? reply.value : [])
+    } finally { round.dispose() }
+  }
+  const rows = await batch(enabled.slice(0, 2), enabled.length > 2 ? 1100 : 2500)
+  const credits = (allowLocal: boolean) => rows.flatMap(entry => {
+    const { cast, year } = entry
+    if (!cast.length) return []
+    const sameYear = rows.filter(other => other.tv && other.year === year)
+    // A local key is never sent to Douban. Require two independent exact TV
+    // listings, billing and genre evidence, and prefer any real subject ID.
+    const local = allowLocal && !blockedTitle && entry.tv && entry.exact && entry.genres.length > 0 &&
+      sameYear.some(other => other.host !== entry.host && other.exact) && !rows.some(other => other.tv && other.id)
+    const id = entry.id ?? (local ? catalogueId(title, year) : undefined)
+    if (!id) return []
+    // Some feeds use zero for an unknown subject. Never choose between conflicting identifiers.
+    // Multiple paths on a host and multiple cast members still count as one vote.
+    const hostCount = new Set(sameYear.map(other => other.host)).size
+    const confirmed = entry.tv && hostCount >= 2 && !restricted.has(id)
+      && !sameYear.some(other => other.id && other.id !== id)
+    const label = sameYear.find(other => other.exact)?.name
+    const genres = [...new Set(sameYear.flatMap(other => other.genres))].slice(0, 8)
+    const series = confirmed && label ? { title: label, year: Number(year), genres, cast, hostCount } : undefined
+    return cast.map(name => ({ id, name, ...(series ? { series } : {}) }))
+  })
+  const first = credits(enabled.length <= 2)
+  // Two preferred hosts can share the same premature release date. Give the
+  // existing backup round a chance to corroborate a current release instead.
+  const currentYear = new Date().getFullYear()
+  if (enabled.length <= 2 || signal?.aborted || first.some(credit => credit.series && credit.series.year <= currentYear) ||
+      (rows.length && !rows.some(entry => entry.tv))) return first
+  // A valid empty list is a reply. Only a complete first-round outage needs
+  // extra hosts. Keep them in the same round so slow feeds have time to answer.
+  rows.push(...await batch(enabled.slice(2, replied ? 5 : 9), 2000))
+  return credits(true)
 }
 
 export interface TitleKey {
@@ -197,7 +282,14 @@ export function matchRecord(item: MediaItem, raw: RawVod, hints: WorkHints = {})
   }
 
   if (named(item.title)) {
-    if (item.year && year && item.year !== year) return Math.abs(item.year - year) === 1 && type === item.type ? { weak: true } : undefined
+    if (item.year && year && item.year !== year) {
+      // Release dates can disagree even on feeds carrying the same series ID.
+      const id = raw.vod_douban_id
+      if (type === 'tv' && item.type === 'tv' && year >= 1900 && year <= 2099 &&
+          (typeof id === 'string' || typeof id === 'number') && /^[1-9]\d{0,15}$/.test(String(id)) && item.id === 'db-' + id &&
+          !adultShelf([raw.vod_class, raw.vod_tag].join(','))) return {}
+      return Math.abs(item.year - year) === 1 && type === item.type ? { weak: true } : undefined
+    }
     if (type !== item.type && !hints.single && (item.type === 'tv' || item.type === 'anime')) {
       if (/剧场版/.test(String(raw.type_name ?? '')) && !item.title.includes('剧场版')) return undefined
       if (!type && year) return { requiresEpisodes: true }
@@ -308,6 +400,7 @@ export function parseLines(from: string, value: string, customEntry?: (raw: stri
 }
 
 const COUNTER = /^(?:第)?\d{1,4}(?:集|期|话|回)?$|^(?:EP|E)\d+$/i
+/** Mixed lists and dated shows keep positional keys, even if some entries have numbers. */
 const numberingCache = new WeakMap<Line, { byNumber: Map<number, Episode>; numeric: boolean; titled: boolean; count: number }>()
 
 export function numbering(line: Line) {
@@ -321,6 +414,14 @@ export function numbering(line: Line) {
   const result = { byNumber, numeric, titled, count: Math.max(0, ...byNumber.keys()) }
   numberingCache.set(line, result)
   return result
+}
+
+/** A numbered episode can also have a mirror on a line containing specials. */
+export function uniqueNumberedEpisode(line: Line, number: number): Episode | undefined {
+  const info = numbering(line)
+  if (info.numeric) return info.byNumber.get(number)
+  const matches = line.episodes.filter(entry => entry.number === number && hasEpisodeNumber(entry, line.episodes.length))
+  return matches.length === 1 ? matches[0] : undefined
 }
 
 interface Issue {

@@ -189,8 +189,8 @@
   .app[data-mobile] .card--wide .card__over { padding-top: 56.25%; }
   .app[data-mobile] .poster .img,
   .app[data-mobile] .card__media .img { position: absolute; top: 0; left: 0; }
-  @media (orientation: portrait), (max-width: 900px) {
-    .app[data-mobile][data-form-factor='tablet'] .mobile-watch:not([data-fullscreen-view]) .mobile-watch__player { height: 56.25vw; max-height: 62vh; }
+  @media (orientation: portrait), (max-width: 799px) {
+    .app[data-mobile][data-form-factor='tablet'] .mobile-watch:not([data-fullscreen-view]) .mobile-watch__player { height: 56.25vw; max-height: 58vh; }
   }
   @media (orientation: portrait) {
     .app[data-mobile][data-form-factor='phone'] .mobile-watch:not([data-fullscreen-view]) .mobile-watch__player { height: 56.25vw; max-height: 62vh; }
@@ -213,5 +213,6 @@
   }
 
   .app[data-mobile] .mobile-watch__stage { flex: none; }
+  .app[data-mobile][data-form-factor='tablet'] .mobile-watch:not([data-fullscreen-view]) .mobile-watch__player { height: 56.25vw; max-height: 58vh; }
   .app[data-mobile] .mobile-watch__body { flex: 1; }
 }

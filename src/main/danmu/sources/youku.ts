@@ -1,7 +1,7 @@
 import { utf8ToBase64 } from '../../../shared/hash'
 import { md5, parseColorInt } from '../codec'
 import { buildQueryString, danmuGetJson, danmuPostJson, danmuRequest, runPool } from '../http'
-import { extractEpisodeNumberFromTitle } from '../matcher'
+import { extractEpisodeNumberFromTitle, varietyEpisodeTitle } from '../matcher'
 import { segmentIndices, type DanmuRange } from '../segments'
 import {
   PLATFORM_LABELS,
@@ -146,7 +146,8 @@ export async function getYoukuEpisodes(candidate: DanmuCandidate, signal?: Abort
     return all
       .filter(v => Boolean(v.id))
       .map((v, idx) => {
-        const title = String(v.displayName || v.title || `第${idx + 1}集`).trim()
+        const label = candidate.type === '综艺' ? varietyEpisodeTitle(v.displayName, v.title) : v.displayName || v.title
+        const title = String(label || `第${idx + 1}集`).trim()
         const seq = /^\d+$/.test(String(v.seq ?? '')) ? Number(v.seq) : null
         return {
           number: (seq && seq > 0 ? seq : null) ?? extractEpisodeNumberFromTitle(title) ?? idx + 1,

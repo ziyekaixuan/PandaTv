@@ -22,9 +22,9 @@ import { DanmuService } from '../src/main/danmu/service'
 import { segmentIndices } from '../src/main/danmu/segments'
 import * as danmuHttp from '../src/main/danmu/http'
 import { buildIqiyiSegmentUrl, getIqiyiEpisodes, parseIqiyiSegmentBuffer, searchIqiyi } from '../src/main/danmu/sources/iqiyi'
-import { parseMangoItems } from '../src/main/danmu/sources/mango'
-import { extractTencentVid, fetchTencentComments, parseTencentBarrageList } from '../src/main/danmu/sources/tencent'
-import { extractYoukuVideoId, parseYoukuDanmuList } from '../src/main/danmu/sources/youku'
+import { getMangoEpisodes, parseMangoItems } from '../src/main/danmu/sources/mango'
+import { extractTencentVid, fetchTencentComments, getTencentEpisodes, parseTencentBarrageList } from '../src/main/danmu/sources/tencent'
+import { extractYoukuVideoId, getYoukuEpisodes, parseYoukuDanmuList } from '../src/main/danmu/sources/youku'
 import type { DanmuCandidate, RawDanmuComment } from '../src/main/danmu/types'
 
 function encodeVarint(value: number): number[] {
@@ -235,6 +235,126 @@ describe('danmu core parsers & codecs (adapted from huangxd-/danmu_api)', () => 
       { number: 5, title: '第5集', url: 'https://v.qq.com/5' },
     ], 5)
     expect(ep?.url).toBe('https://v.qq.com/5')
+  })
+
+  it.each([
+    ['第2期下', ['先导片', '第2期下 加更版', '第二期（下）：音乐会', '第2期上'], 2],
+    ['第０２期（中）', ['第2期上', '第2期下', '第2期·中'], 2],
+    ['20250608（下）', ['2025-06-08 第2期上', '2025年6月8日 第二期 下'], 1],
+    ['第20250608期上', ['20250608（下）', '2025.06.08 第2期（上）'], 1],
+    ['20250608 第2期', ['20250608 第3期', '第2期', '20250608 第2期：出发'], 2],
+    ['第2期', ['第2期预告', '第2期加更', '第2期：下乡体验'], 2],
+    ['第2期 加更版', ['第二期', '加更：第二期'], 1],
+    ['第十二期下', ['第2期下', '第12期（下）'], 1],
+    ['第2期下', ['第2期（上篇）', '第2期（下篇）一起出发'], 1],
+    ['第2期下', ['第2期下（加更）', '第2期下（正片）'], 1],
+    ['20250608第2期下', ['2025-06-08 第2期下 预告', '20250608 第二期 下半场'], 1],
+    ['第2期', ['第2期（上）', '第2期（下）'], undefined],
+    ['第2期', ['第2期会员加长版', '第2期 海边重聚'], 1],
+    ['第2期', ['先导片', '20250601', '20250608'], undefined],
+    ['第2期', ['先导片', '精彩开场', '第2集'], 2],
+    ['第2期', ['预告片', '第1集', '第3集'], undefined],
+    ['第2期', ['第2期下', '第2期上', '20250608'], undefined],
+    ['第2期下', ['第2期上', '第2集', '第3期下'], undefined],
+    ['第2期下', ['第2期上'], undefined],
+    ['20250608', ['20250608（上）', '20250608（下）'], undefined],
+    ['20250608 第2期下', ['20250607 第2期下', '20250608 第2期上'], undefined],
+    ['第2期下', ['第2期（下）海边', '第2期（下）森林'], undefined],
+  ] as const)('matches variety issues by their label, independent of list position: %s', (title, titles, index) => {
+    const links = titles.map((title, i) => ({ title, number: i + 1, url: String(i) }))
+    const expected = index === undefined ? undefined : links[index]
+    expect(pickEpisodeLink(links, 1, title)).toBe(expected)
+    expect(pickEpisodeLink([...links].reverse(), 1, title)).toBe(expected)
+  })
+
+  it('uses numbered main issues even when previews and the provider order disagree', () => {
+    const links = ['第2期加更', '第1期', '第二期', '第3期'].map((title, index) => ({ title, number: index + 1, url: title }))
+    expect(pickEpisodeLink(links, 2, undefined, false, true)).toBe(links[2])
+    expect(pickEpisodeLink(links, 2, '第2集', false, true)).toBe(links[2])
+    expect(pickEpisodeLink(links, 2, '02', false, true)).toBe(links[2])
+    expect(pickEpisodeLink(links, 5, undefined, false, true)).toBeUndefined()
+  })
+
+  it('keeps movie and drama selection when a title contains a date', () => {
+    const links = ['第1集', '第2集'].map((title, index) => ({ title, number: index + 1, url: title }))
+    expect(pickEpisodeLink(links, 2, '2025年6月8日的回忆', false, false)).toBe(links[1])
+    expect(pickEpisodeLink(links, 2, '第2期下', true)).toBe(links[0])
+  })
+
+  it('uses a unique named issue and rejects indistinguishable parts or repeat counters', () => {
+    const links = ['第1期：送机篇', '第2期：到达篇'].map((title, i) => ({ title, url: title, number: i + 1 }))
+    expect(pickEpisodeLink(links, 2, '送机篇', false, true)).toBe(links[0])
+    const split = ['第1期上', '第1期下'].map(title => ({ title, url: title, number: 1 }))
+    expect(pickEpisodeLink(split, 1, undefined, false, true)).toBeUndefined()
+    const generic = ['第1集', '第2集'].map(title => ({ title, url: title, number: 1 }))
+    expect(pickEpisodeLink(generic, 1, '第2期', false, true)).toBe(generic[1])
+    expect(pickEpisodeLink(generic, 1, '第2期下', false, true)).toBeUndefined()
+    expect(pickEpisodeLink([...generic, { ...generic[1]!, url: 'other' }], 1, '第2期', false, true)).toBeUndefined()
+  })
+
+  it('rejects other seasons even when a show alias and year match', () => {
+    const candidate: DanmuCandidate = {
+      id: 'mango:1', platform: 'mango', platformLabel: '芒果TV', type: '综艺',
+      title: '周末旅行 第一季', year: 2025, mediaId: '1',
+    }
+    expect(scoreCandidate(candidate, '周末旅行 第二季', ['周末旅行'], 2025, 'variety')).toBeLessThan(0)
+  })
+
+  it('keeps both the date and the part when sources split them across fields', async () => {
+    const title = '周末旅行'
+    const date = '20250608'
+    const parts = ['第2期（上）', '第2期（下）']
+    const videos = parts.map((part, i) => ({
+      content_type: 1, album_order: i + 1, qipu_id: String(100 + i), short_display_name: date, title: title + part,
+    }))
+    const blocks = [{ bk_type: 'album_episodes', data: { data: [{ videos: { feature_paged: { first: videos } } }] } }]
+    const item_datas = parts.map((part, i) => ({ item_params: { vid: String(100 + i), play_title: date, union_title: part } }))
+    const get = vi.spyOn(danmuHttp, 'danmuGetJson')
+      .mockResolvedValueOnce({ status: 200, headers: {}, data: { status_code: 0, data: { template: { tabs: [{ blocks }] } } } })
+      .mockResolvedValueOnce({ status: 200, headers: {}, data: { videos: parts.map((part, i) => ({
+        id: String(100 + i), displayName: date, title: part, seq: i + 1,
+      })) } })
+      .mockResolvedValueOnce({ status: 200, headers: {}, data: { data: { list: parts.map((part, i) => ({
+        video_id: 100 + i, t1: date, t3: part,
+      })) } } })
+    const post = vi.spyOn(danmuHttp, 'danmuPostJson').mockResolvedValue({
+      status: 200, headers: {}, data: { ret: 0, data: { module_list_datas: [{ module_datas: [{ item_data_lists: { item_datas } }] }] } },
+    })
+    try {
+      const providers = { iqiyi: getIqiyiEpisodes, youku: getYoukuEpisodes, mango: getMangoEpisodes, tencent: getTencentEpisodes }
+      for (const platform of ['iqiyi', 'youku', 'mango', 'tencent'] as const) {
+        const links = await providers[platform]({ id: platform + ':1', platform, platformLabel: platform, title, type: '综艺', mediaId: '123' })
+        expect(pickEpisodeLink(links, 1, '第2期下')?.url, platform).toContain('101')
+        expect(pickEpisodeLink(links, 2, '20250608上')?.url, platform).toContain('100')
+      }
+    } finally {
+      get.mockRestore()
+      post.mockRestore()
+    }
+  })
+
+  it.each([undefined, { startMs: 0, endMs: 120_000 }])('tries another source when the variety part is missing (range %o)', async range => {
+    const comments = vi.fn(async (url: string) => [{ time: 1, mode: 1 as const, text: url, color: 0xffffff }])
+    const service = new DanmuService({ adapters: {
+      mango: {
+        platform: 'mango',
+        search: async title => ['first', 'second'].map(mediaId => ({
+          id: 'mango:' + mediaId, platform: 'mango', platformLabel: '芒果TV', title, type: '综艺', mediaId,
+        })),
+        episodes: async candidate => candidate.mediaId === 'first'
+          ? [{ number: 1, title: '第2期上', url: 'wrong' }]
+          : [{ number: 8, title: '第二期（下）', url: 'right' }],
+        comments,
+      },
+      tencent: { platform: 'tencent', search: async () => [], episodes: async () => [], comments: async () => [] },
+      iqiyi: { platform: 'iqiyi', search: async () => [], episodes: async () => [], comments: async () => [] },
+      youku: { platform: 'youku', search: async () => [], episodes: async () => [], comments: async () => [] },
+      bilibili: { platform: 'bilibili', search: async () => [], episodes: async () => [], comments: async () => [] },
+    } })
+    const request = { title: '周末旅行', episode: 1, type: 'variety' as const, episodeTitle: '第2期下' }
+    expect((await service.fetch(request, range)).candidateId).toBe('mango:second')
+    expect(comments.mock.calls.map(([url]) => url)).toEqual(['right'])
+    expect((await service.fetch({ ...request, episodeTitle: '第2期上' }, range)).candidateId).toBe('mango:first')
   })
 
   it('discards cancelled and superseded desktop requests while they are waiting for metadata', async () => {

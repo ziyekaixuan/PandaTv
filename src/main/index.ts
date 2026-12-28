@@ -19,6 +19,9 @@ import { loadRuleCalibration } from './health/config'
 import { SourceHealthStore } from './health/store'
 import { OffsetCache } from './playback/offset-cache'
 import { UserStore } from './state'
+import { LanHistory } from './lan-history'
+import { historyExchange } from '../shared/lan-history'
+import { restoreFavoriteListings, savedListing } from '../shared/user-state'
 import { invokeData, rpc, type Services } from './ipc'
 import { checkUpdate, cleanupUpdateCache, downloadUpdate, launchUpdateInstaller, RELEASE_PAGE, type UpdateAsset } from './updates'
 import type { DesktopPlatform } from '../shared/api'
@@ -186,6 +189,8 @@ async function createWindow() {
     : undefined
   const noticeTimes = new Map<string, number>()
   data = new DoubanDataSource({
+    historyListing: id => savedListing(getUser().get(), id),
+    findCredits: (query, signal) => services.playback.findCredits(query, signal),
     imageUrl: url => proxy!.registerImage(url),
     cacheDir: join(app.getPath('userData'), 'cache'),
     searchTitlesDir: join(app.getAppPath(), 'resources'),
@@ -203,7 +208,24 @@ async function createWindow() {
   // The home page is what the window opens on: read it while the window is still being built.
   void data.home().catch(() => { /* The page's own request reports the failure. */ })
   const userPath = join(app.getPath('userData'), 'user-v1.json')
-  const getUser = () => user ??= new UserStore(userPath)
+  const openUser = (store: UserStore) => {
+    void restoreFavoriteListings(store, id => data!.cachedListing(id)).catch(() => console.info('[metadata] Could not restore favorites'))
+    return store
+  }
+  const getUser = () => user ??= openUser(new UserStore(userPath))
+  const historyLan = new LanHistory(historyExchange(() => getUser().get(), async action => {
+    const next = await getUser().dispatch(action)
+    mainWindow?.webContents.send('panda:user', next)
+    return next
+  }, id => data!.cachedListing(id)))
+  let sharing = false
+  const updateSharing = (enabled = false) => {
+    if (sharing === enabled) return
+    sharing = enabled
+    if (enabled) void historyLan.start().catch(() => { sharing = false })
+    else historyLan.stop()
+  }
+  try { updateSharing(getUser().get().settings.lanHistory) } catch { /* user recovery is shown by the renderer */ }
   const customRoutes = desktopCustomRoutes(join(app.getPath('userData'), 'custom-routes-v1.json'))
   const drpy = desktopDrpyRoutes(join(app.getPath('userData'), 'drpy-routes-v1.json'))
   const routes = new CombinedPlaybackRoutes(customRoutes, drpy)
@@ -230,9 +252,14 @@ async function createWindow() {
     buffer: calibration?.buffer,
     budget: calibration?.budget,
     user: getUser,
-    changed: () => mainWindow?.webContents.send('panda:user', getUser().get()),
+    searchPreview: (request, results) => mainWindow?.webContents.send('panda:search-preview', { request, results }),
+    changed: () => {
+      const state = getUser().get()
+      updateSharing(state.settings.lanHistory)
+      mainWindow?.webContents.send('panda:user', state)
+    },
     recovery: () => UserStore.recovery(userPath),
-    recover: restoreBackup => { user = UserStore.recover(userPath, restoreBackup); return user.get() }
+    recover: restoreBackup => { user = openUser(UserStore.recover(userPath, restoreBackup)); return user.get() }
   }
   const isMac = process.platform === 'darwin'
   mainWindow = new BrowserWindow({
@@ -246,7 +273,10 @@ async function createWindow() {
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true, sandbox: true, nodeIntegration: false,
-      webSecurity: true, spellcheck: false, backgroundThrottling: !keepWindowHidden,
+      // Automated inactive windows still need a real frame clock for the
+      // performance probe. Electron otherwise throttles requestAnimationFrame
+      // to roughly 1 Hz as soon as the test window is shown without focus.
+      webSecurity: true, spellcheck: false, backgroundThrottling: !keepWindowHidden && !showInactive,
     }
   })
   if (desktopPlatform === 'win32' && savedWindowBounds) mainWindow.setBounds(savedWindowBounds)
@@ -269,6 +299,10 @@ async function createWindow() {
     if (!trusted(event) || typeof method !== 'string' || method.length > 40 || !Array.isArray(args) || args.length > 4) return { ok: false, error: { code: 'INVALID_INPUT', message: extra.invalidInput } }
     return rpc(async () => {
       switch (method) {
+        case 'history.sync':
+          if (!getUser().get().settings.lanHistory) throw new Error('INVALID_INPUT')
+          updateSharing(true)
+          return historyLan.sync()
         case 'window.state': return windowState()
         case 'window.minimize': mainWindow!.minimize(); return
         case 'window.maximize': mainWindow!.isMaximized() ? mainWindow!.unmaximize() : mainWindow!.maximize(); return
@@ -358,6 +392,7 @@ async function createWindow() {
     closeTimer = setTimeout(() => void finishClose(), 2000)
   })
   mainWindow.on('closed', () => {
+    historyLan.stop()
     services.libraryRequests?.forEach(controller => controller.abort())
     services.danmuStarts?.forEach(controller => controller.abort())
     danmu?.clear()

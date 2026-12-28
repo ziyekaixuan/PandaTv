@@ -111,6 +111,18 @@ object Copy {
     }
 
     object Me {
+        const val SYNC = "同步"
+        const val SHARING = "局域网同步"
+        const val SYNC_DESCRIPTION = "开启后，同一局域网内已启用的 Panda 客户端都能读取和合并你的观看记录"
+        const val SYNC_START = "开启并同步"
+        const val SYNC_WAIT = "正在搜索并同步观看记录…"
+        const val SYNC_EMPTY = "未发现设备，请在同一网络的其他 Panda 客户端打开应用并开启局域网同步"
+        const val SYNC_FAILED = "同步失败，请检查局域网权限和网络连接后重试"
+        fun syncResult(synced: Int, failed: Int) = when {
+            synced == 0 -> if (failed > 0) SYNC_FAILED else SYNC_EMPTY
+            failed > 0 -> "已同步 $synced 台，$failed 台未完成"
+            else -> "已与 $synced 台设备同步观看记录"
+        }
         const val FAVORITES = "收藏"
         const val HISTORY = "历史"
         const val TODAY = "今天"

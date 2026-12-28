@@ -26,6 +26,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 class MeScreen(ctx: Context, nav: Navigator, initialTab: String? = null) : Screen(ctx, nav) {
     override val activeTab: String = "me"
@@ -57,6 +58,9 @@ class MeScreen(ctx: Context, nav: Navigator, initialTab: String? = null) : Scree
     private lateinit var favTabBtn: LinearLayout
     private lateinit var histTabBtn: LinearLayout
     private lateinit var clearHistBtn: LinearLayout
+    private lateinit var syncHistBtn: LinearLayout
+    private var syncing = false
+    private var unsubscribe: (() -> Unit)? = null
     private var entries: List<Pair<MediaItem, HistoryEntry?>> = emptyList()
     private var loadJob: Job? = null
     private var destroyed = false
@@ -87,18 +91,51 @@ class MeScreen(ctx: Context, nav: Navigator, initialTab: String? = null) : Scree
     }
 
     override fun onShown() {
+        if (unsubscribe == null) unsubscribe = nav.app.userStore.subscribe { next ->
+            scope.launch {
+                if (unsubscribe != null && tab == "history" && next.history != requestedHistory) refresh()
+            }
+        }
         val state = nav.app.userStore.get()
         val ids = if (tab == "history") state.history.map { it.id } else state.favorites
         if (requestedTab != tab || requestedIds != ids || (tab == "history" && requestedHistory != state.history)) refresh()
         else if (!loading && pageError == null && (!initialLoaded || resumePage)) loadPage()
     }
 
-    override fun onHidden() { resumePage = loading; generation++; loadJob?.cancel(); loading = false }
+    override fun onHidden() {
+        unsubscribe?.invoke()
+        unsubscribe = null
+        resumePage = loading
+        generation++
+        loadJob?.cancel()
+        loading = false
+    }
 
     override fun onDestroy() {
         destroyed = true
+        unsubscribe?.invoke()
         loadJob?.cancel()
         scope.cancel()
+    }
+
+    private fun syncHistory() {
+        if (syncing || destroyed) return
+        if (!nav.app.userStore.get().settings.lanHistory) {
+            nav.confirm(Copy.Me.SYNC_DESCRIPTION, Copy.Me.SYNC_START) {
+                nav.saveUser(StateAction.UpdateSettings(lanHistory = true)) { syncHistory() }
+            }
+            return
+        }
+        syncing = true
+        nav.toast(Copy.Me.SYNC_WAIT)
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { nav.app.syncHistory() }
+                nav.toast(Copy.Me.syncResult(result.synced, result.failed))
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { nav.toast(Copy.Me.SYNC_FAILED) }
+            finally { syncing = false }
+        }
     }
 
     private fun buildBar() {
@@ -154,6 +191,14 @@ class MeScreen(ctx: Context, nav: Navigator, initialTab: String? = null) : Scree
         bar.addView(favTabBtn)
         bar.addView(histTabBtn)
         bar.addView(View(ctx).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        syncHistBtn = Theme.pillButton(ctx, Copy.Me.SYNC, padH = 15, padV = 8).apply {
+            setOnKeyListener(upToTopBar)
+            setOnClickListener { syncHistory() }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = Theme.dp(ctx, 10)
+            }
+        }
+        bar.addView(syncHistBtn)
         bar.addView(clearHistBtn)
         root.addView(bar)
     }
@@ -161,6 +206,7 @@ class MeScreen(ctx: Context, nav: Navigator, initialTab: String? = null) : Scree
     private fun syncTabs() {
         Theme.setPillSelected(favTabBtn, tab == "favorites")
         Theme.setPillSelected(histTabBtn, tab == "history")
+        syncHistBtn.visibility = if (tab == "history") View.VISIBLE else View.GONE
         clearHistBtn.visibility = if (tab == "history" && nav.app.userStore.get().history.isNotEmpty()) View.VISIBLE else View.GONE
     }
 

@@ -74,7 +74,7 @@ class ImageLoader(context: Context) {
         view.alpha = 1f
     }
 
-    fun loadBackdrop(view: ImageView, item: MediaItem, width: Int, height: Int) {
+    fun loadBackdrop(view: ImageView, item: MediaItem, width: Int, height: Int, onResult: ((Boolean) -> Unit)? = null) {
         val original = item.backdrop ?: item.poster
         val large = original?.let(Normalize::largeStill)
         val fallback = if (original != large) original else item.poster
@@ -82,8 +82,8 @@ class ImageLoader(context: Context) {
         val targetHeight = height.coerceAtMost(1080)
         load(view, large, targetWidth, targetHeight) { ok ->
             if (!ok && fallback != null && fallback != large) {
-                load(view, fallback, targetWidth, targetHeight)
-            }
+                load(view, fallback, targetWidth, targetHeight, onResult = onResult)
+            } else onResult?.invoke(ok)
         }
     }
 

@@ -22,6 +22,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.Interpolator
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -68,6 +70,7 @@ object Theme {
     const val GLASS_STRONG = 0xEB141311.toInt()
 
     val decelerate = DecelerateInterpolator(1.8f)
+    val settle: Interpolator = PathInterpolator(0.22f, 0.8f, 0.28f, 1f)
     private var lastFocusChangeMs = 0L
     private var bundledTypeface: Typeface? = null
 
@@ -193,8 +196,8 @@ object Theme {
                 v.animate()
                     .scaleX(target)
                     .scaleY(target)
-                    .setDuration(if (rapid) 65L else if (hasFocus) 135L else 105L)
-                    .setInterpolator(decelerate)
+                    .setDuration(if (rapid) 80L else if (hasFocus) 165L else 115L)
+                    .setInterpolator(if (hasFocus) settle else decelerate)
                     .start()
             }
             onFocusChanged?.invoke(hasFocus)
@@ -234,7 +237,15 @@ object Theme {
         view.alpha = 0.8f
         view.translationY = risePx.toFloat()
         view.animate().alpha(1f).translationY(0f).setStartDelay(0L)
-            .setDuration(120L).setInterpolator(decelerate).start()
+            .setDuration(155L).setInterpolator(settle).start()
+    }
+
+    fun revealPanel(panel: View, offsetDp: Int, opening: Boolean = true) {
+        panel.animate().cancel()
+        val motion = opening && TvMotion.enabled(panel.context)
+        panel.alpha = if (motion) 0.9f else 1f
+        panel.translationX = if (motion) dp(panel.context, offsetDp).toFloat() else 0f
+        if (motion) panel.animate().alpha(1f).translationX(0f).setDuration(170L).setInterpolator(settle).start()
     }
 
     fun label(

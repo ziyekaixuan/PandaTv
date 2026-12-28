@@ -15,6 +15,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -23,6 +24,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.recyclerview.widget.RecyclerView
 import app.panda.tv.model.Copy
+import app.panda.tv.tvbox.CctvChannels
 import app.panda.tv.tvbox.LiveChannel
 import app.panda.tv.tvbox.LiveGuide
 import app.panda.tv.tvbox.LiveProgramme
@@ -48,7 +50,9 @@ internal fun liveMediaSource(line: LiveStreamLine, id: String): androidx.media3.
         .setReadTimeoutMs(20_000)
         .setUserAgent(line.userAgent.ifBlank { "Mozilla/5.0 (Linux; Android 11; TV) PandaTV/1.0" })
         .setDefaultRequestProperties(headers)
-    return DefaultMediaSourceFactory(factory).createMediaSource(MediaItem.Builder().setUri(line.url).setMediaId(id).build())
+    val item = MediaItem.Builder().setUri(line.url).setMediaId(id)
+    if (line.forceHls) item.setMimeType(MimeTypes.APPLICATION_M3U8)
+    return DefaultMediaSourceFactory(factory).createMediaSource(item.build())
 }
 
 /** A single muted preview follows the focused station, with the same artwork fades as Home. */
@@ -428,7 +432,11 @@ class LiveScreen(ctx: Context, nav: Navigator, restored: Bundle? = null) : Scree
             holder.bound = channel
             val split = LiveGuide.station(channel) != null && ' ' in channel.name
             holder.code.text = if (split) channel.name.substringBefore(' ') else channel.name
-            holder.label.text = if (split) channel.name.substringAfter(' ') else channel.group
+            holder.label.text = when {
+                split -> channel.name.substringAfter(' ')
+                source?.id == CctvChannels.ID -> channel.lines.map { it.label }.distinct().joinToString(" / ")
+                else -> channel.group
+            }
             holder.itemView.contentDescription = channel.name
             holder.itemView.isSelected = selected == channel
         }

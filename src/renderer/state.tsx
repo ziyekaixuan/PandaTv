@@ -10,7 +10,7 @@ import { playbackPreferences } from './playback-preferences'
 import { useBackHandler } from './router'
 import { isMobilePlatform } from './device'
 
-const emptyUser: UserState = { favorites: [], history: [], searches: [], settings: { ...DEFAULT_SETTINGS } }
+const emptyUser: UserState = { favorites: [], favoriteListings: {}, history: [], searches: [], settings: { ...DEFAULT_SETTINGS } }
 const UserContext = createContext<{
   state: UserState
   ready: boolean
@@ -56,7 +56,7 @@ export function useUser() {
   return value
 }
 
-export function useRemote<T>(loader: () => Promise<T>, dependencies: DependencyList, keepPreviousData = false, requestKey?: string | number) {
+export function useRemote<T>(loader: (preview: (value: T) => void) => Promise<T>, dependencies: DependencyList, keepPreviousData = false, requestKey?: string | number) {
   const [data, setData] = useState<T>()
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<unknown>(null)
@@ -70,7 +70,7 @@ export function useRemote<T>(loader: () => Promise<T>, dependencies: DependencyL
     setLoading(true)
     if (!keepPreviousData) setData(undefined)
     setError(null)
-    Promise.resolve().then(() => latest.current()).then(next => {
+    Promise.resolve().then(() => latest.current(value => { if (active) setData(value) })).then(next => {
       if (active) setData(next)
     }, problem => { if (active) setError(problem) }).finally(() => {
       if (active) { setLoading(false); setSettledKey(settleToken) }
@@ -143,7 +143,7 @@ function ToastViewport() {
   </Toast.Viewport></Toast.Portal>
 }
 
-type ConfirmOptions = { title: string; confirm?: string; danger?: boolean }
+type ConfirmOptions = { title: string; description?: string; confirm?: string; danger?: boolean }
 const ConfirmContext = createContext<((options: ConfirmOptions) => Promise<boolean>) | null>(null)
 const WindowControlsContext = createContext<HTMLElement | null>(null)
 export const useWindowControlsContainer = () => useContext(WindowControlsContext)
@@ -204,6 +204,7 @@ export function UiProvider({ children }: { children: ReactNode }) {
             <div ref={setControlsHost} />
           </div>}>
             <AlertDialog.Title className="dialog__title">{confirmation?.title}</AlertDialog.Title>
+            {confirmation?.description && <AlertDialog.Description className="dialog__desc">{confirmation.description}</AlertDialog.Description>}
             <div className="dialog__actions">
               <AlertDialog.Close className="btn btn--ghost" ref={cancel}>{t.action.cancel}</AlertDialog.Close>
               <button className={`btn ${confirmation?.danger ? 'btn--danger' : 'btn--primary'}`} onClick={() => finish(true)}>{confirmation?.confirm ?? t.action.confirm}</button>

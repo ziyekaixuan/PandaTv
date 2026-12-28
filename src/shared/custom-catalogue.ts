@@ -11,7 +11,7 @@ import { cloudLineAllowed, cloudOnlySource } from './cloud-drives'
 type CustomVod = RawVod & { playbackBase?: string }
 interface CataloguePayload { type: 0 | 1; list: CustomVod[]; pagecount: number; identified: boolean; empty: boolean }
 
-const fields = ['vod_name', 'vod_play_from', 'vod_play_url', 'type_name', 'vod_area'] as const
+const fields = ['vod_name', 'vod_play_from', 'vod_play_url', 'type_name', 'vod_area', 'vod_class', 'vod_tag'] as const
 
 function rows(values: unknown[]): RawVod[] {
   return values.slice(0, 250).flatMap(value => {
@@ -21,6 +21,9 @@ function rows(values: unknown[]): RawVod[] {
     if ((typeof id !== 'number' && typeof id !== 'string') || !String(id).trim() || String(id).length > 4096) return []
     const result: RawVod = { vod_id: id }
     if (typeof year === 'string' || typeof year === 'number') result.vod_year = year
+    const subject = row.vod_douban_id
+    if (typeof subject === 'number') result.vod_douban_id = subject
+    if (typeof subject === 'string' && subject.trim()) result.vod_douban_id = subject.trim()
     for (const field of fields) if (typeof row[field] === 'string') result[field] = row[field]
     return [result]
   })

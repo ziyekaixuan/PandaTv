@@ -1,5 +1,5 @@
 import { DataError } from './errors'
-import { list, positive, row, text } from './normalize'
+import { hideFromRecommendations, list, positive, row, text } from './normalize'
 
 export interface HotQuery { title: string; score: number }
 
@@ -14,13 +14,18 @@ export function hotQueries(raw: unknown, board: 'movie' | 'teleplay'): HotQuery[
   const root = row(raw), data = row(root.data)
   if (root.success !== true || !Array.isArray(data.cards)) throw new DataError('INVALID_RESPONSE', 'Invalid hot-search response')
   const entries = list(data.cards).flatMap(card => row(card).component === 'tabImgInfoList' ? list(row(card).content).flatMap(group => list(row(group).content)) : [])
+  let verified = false
   const result = entries.flatMap(entry => {
     const value = row(entry), heat = row(value.hotScore)
     const title = text(value.title), score = positive(heat.value)
     if (value.Sa !== 'fyb_' + board || !title || title.length > 100 || !score || heat.desc !== '热搜指数') return []
+    verified = true
+    // Only the first description line contains the region and genre columns.
+    const genres = text(list(value.desc)[0])?.split('|')[1]
+    if (genres && hideFromRecommendations([genres])) return []
     return [{ title, score }]
   })
-  if (!result.length) throw new DataError('INVALID_RESPONSE', 'No verified movie search queries')
+  if (!verified) throw new DataError('INVALID_RESPONSE', 'No verified movie search queries')
   return result
 }
 export function combineHotQueries(boards: HotQuery[][]): string[] {

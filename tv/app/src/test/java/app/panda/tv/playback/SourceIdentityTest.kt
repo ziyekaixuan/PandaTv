@@ -66,6 +66,40 @@ class SourceIdentityTest {
         assertEquals(1, service.sources(series, 52).list.size)
     }
 
+    @Test fun `only matching TV subjects can carry a conflicting release year`() {
+        val record = raw("内地").copy(vodName = item.title, vodYear = "2025", typeName = "国产剧", vodDoubanId = "26647087")
+        assertEquals(RecordMatch(), PlaybackMatchers.matchRecord(item, record))
+        for (bad in listOf(record.copy(vodDoubanId = null), record.copy(vodDoubanId = "123"), record.copy(vodDoubanId = "0"),
+            record.copy(vodName = "三体第二季"), record.copy(typeName = "电影"), record.copy(vodArea = "美国"),
+            record.copy(typeName = "伦理剧"), record.copy(tags = "情色"))) {
+            assertNull(PlaybackMatchers.matchRecord(item, bad))
+        }
+    }
+
+    @Test fun `unique numbered episodes remain playable on mixed lines with conflicting years`() = runBlocking {
+        val rules = admissionRules(listOf("a", "b", "c"))
+        val catalogue = CatalogueFetcher { url, _ ->
+            val key = java.net.URI(url).host.substringBefore('.')
+            val labels = mutableListOf("第1集")
+            if (key != "a") labels.addAll(listOf("番外", "第2集", "第3集完结"))
+            if (key == "c") labels.add("EP02")
+            val row = mapOf("vod_id" to 1, "vod_name" to item.title, "type_name" to "电视剧", "vod_douban_id" to 26647087,
+                "vod_year" to if (key == "b") 2025 else 2023, "vod_play_from" to "mp4",
+                "vod_play_url" to labels.mapIndexed { index, label -> "$label\$https://$key.media.example.org/$index.mp4" }.joinToString("#"))
+            Json.stringify(mapOf("pagecount" to 1, "list" to listOf(row)))
+        }
+        val media = object : MediaFetcher {
+            override suspend fun text(url: String, headers: Map<String, String>): Pair<String, String> = error("Unexpected manifest")
+            override suspend fun open(url: String, headers: Map<String, String>) = admissionResponse(url).first
+        }
+        val service = PlaybackService({ rules }, WarmMediaCache(), catalogue, mediaFetcher = media)
+        assertEquals(3, service.availability(item, complete = true).episodes)
+        assertEquals(listOf("a", "b", "c"), service.sources(item, 1).list.map { it.key })
+        assertEquals(listOf("b"), service.sources(item, 2).list.map { it.key })
+        assertEquals("https://b.media.example.org/2.mp4", service.resolve(item, 2).url)
+        assertEquals(listOf("b", "c"), service.sources(item, 3).list.map { it.key })
+    }
+
     @Test fun `production country conflicts exclude another adaptation despite a matching title and misreported year`() {
         assertNull(PlaybackMatchers.matchRecord(item, raw("美国")))
         assertNull(PlaybackMatchers.matchRecord(item, raw("美国").copy(vodYear = "2024")))

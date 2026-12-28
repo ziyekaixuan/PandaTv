@@ -258,7 +258,8 @@ const DesktopDanmuOverlay = memo(function DesktopDanmuOverlay({ videoRef, commen
 export const DanmuOverlay = memo(function DanmuOverlay(props: DanmuOverlayProps) {
   if (!props.mobile) return <DesktopDanmuOverlay {...props} />
   const placeholder = <div className="player__danmu" aria-hidden="true" data-enabled={props.enabled ? '' : undefined} data-engine="danmujs" />
-  if (!props.enabled) return placeholder
+  // Pending and empty results need no playback timers or layout observers.
+  if (!props.enabled || !props.comments?.length) return placeholder
   return <Suspense fallback={placeholder}>
     <MobileDanmuOverlay {...props} />
   </Suspense>

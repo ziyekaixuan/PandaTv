@@ -12,6 +12,8 @@ data class LiveStreamLine(
     val headers: Map<String, String> = emptyMap(),
     val catchupSource: String = "",
     val catchupDays: Int = 7,
+    // Some entry points redirect to a playlist without an HLS extension in the original URL.
+    val forceHls: Boolean = false,
 )
 
 data class LiveChannel(

@@ -46,7 +46,7 @@ export async function qualityNetwork() {
     metadataOffline: false, metadataDelayMs: 0, searchUnavailable: false, sources: { a: 'json', b: 'normal', c: 'normal' } as Record<Source, Behaviour>,
     holdPlayback: false, shortPlaylist: '', segmentDelayMs: 0, extendedCatalogue: '', emptyCatalogue: false, chapters: false,
     episodeNumbers: undefined as number[] | undefined, totalEpisodes: 3, undecodableSources: 0, damagedSegments: [] as string[],
-    drpyHost: 'https://a.catalog.qa.example.org', failNextPlayback: false,
+    drpyHost: 'https://a.catalog.qa.example.org', failNextPlayback: false, taggedTvDetail: false,
   }
   const held = new Set<() => void>()
   let segmentsAfterFirst: Promise<void> | undefined
@@ -331,6 +331,7 @@ export async function qualityNetwork() {
     if (/\/photos$/.test(path)) { json(res, { photos: [{ image: { large: { width: 854, height: 480, url: 'https://img1.doubanio.com/quality/backdrop.png' } } }] }); return }
     if (/\/recommendations$/.test(path)) { json(res, rows); return }
     const subject = /^(movie|tv)\/(\d+)$/.exec(path)
+    if (state.taggedTvDetail && path === 'tv/2001') { json(res, { ...card(2001, 'tv'), tags: ['同性'] }); return }
     if (subject) { const id = Number(subject[2]); json(res, card(id, id >= 2000 && id < 3000 ? 'tv' : 'movie', '剧情', state.totalEpisodes)); return }
     if (state.searchUnavailable && path === 'search/movie') { record.status = 404; json(res, {}, 404); return }
     if (/search|suggest/.test(path)) { json(res, { total: 2, count: 50, items: [card(2001, 'tv'), card(1001)] }); return }

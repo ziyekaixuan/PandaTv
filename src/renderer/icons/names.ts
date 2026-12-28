@@ -56,6 +56,7 @@ export const iconNames = [
   'subtitles',
   'trash',
   'tv',
+  'unlock',
   'user',
   'volume',
   'volume-low',

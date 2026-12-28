@@ -1,8 +1,29 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { adultShelf } from '../src/main/adult'
 import { searchTerms as desktopTerms } from '../src/main/playback/service'
 import { searchTerms as mobileTerms } from '../src/shared/playback-rules'
 import { installMobileCompat } from '../src/mobile/compat'
+
+it('installs cancellation before mobile services start even if Request already has a signal property', async () => {
+  const request = vi.fn((_url: string, _init?: RequestInit) => new Promise<Response>(() => {}))
+  try {
+    vi.stubGlobal('AbortController', undefined)
+    vi.stubGlobal('AbortSignal', undefined)
+    vi.stubGlobal('__pandaAbortFetchPatched', undefined)
+    vi.stubGlobal('fetch', request)
+    installMobileCompat()
+    const controller = new AbortController()
+    const pending = fetch('/metadata', { signal: controller.signal })
+    expect(request.mock.calls[0]?.[1]?.signal).toBeUndefined()
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(() => controller.signal.throwIfAborted()).toThrow()
+    await expect(fetch('/metadata', { signal: controller.signal })).rejects.toMatchObject({ name: 'AbortError' })
+    expect(request).toHaveBeenCalledOnce()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
 
 it.each([
   ['AV', true], ['ＡＶ', true], ['电影 AV', true], ['av专区', true],

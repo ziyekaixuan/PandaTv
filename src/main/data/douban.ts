@@ -1,4 +1,4 @@
-import type { ChannelFilters, ChannelQuery, DataSource, HomeFeed, MediaItem, MediaType, Page } from '../../contract/types';
+import type { CatalogueIdentity, ChannelFilters, ChannelQuery, DataSource, HomeFeed, MediaItem, MediaType, Page } from '../../contract/types';
 import type { Credit, Detail, LibraryPage, PersonInfo, SearchResults } from '../../shared/api';
 import { dataCopy } from '../../copy.extra';
 import { t } from '../../contract/copy';
@@ -6,11 +6,11 @@ import { SEARCH_QUERY_MAX } from '../../contract/constants';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DataError, DoubanHttp, type DataWarning } from './http';
-import { landscapePhoto, list, normalize, personId, positive, principalCredits, requiredArray, row, subjectId, text, type DoubanKind, type Normalized } from './normalize';
+import { isCatalogueId, landscapePhoto, list, mediaKey, normalize, personId, positive, principalCredits, requiredArray, row, subjectId, text, type DoubanKind, type Normalized } from './normalize';
 import { MetadataStore } from './store';
-import { librarySlice, optionalRecommendations, readLibrary, readListedSubject } from './catalog';
+import { librarySlice, optionalRecommendations, parseSubject, readLibrary, readListedSubject, recommendedItems } from './catalog';
 import { searchPages, searchResponse, uniqueTitles, type SearchRows } from './search';
-import { filmographySearch, personProfile, personWorkPage, suggestedPeople, type FindCredits, type ReadFilmography } from './filmography';
+import { filmographySearch, missingMetadata, personProfile, personWorkPage, recoverSeries, suggestedPeople, type FindCredits, type ReadFilmography } from './filmography';
 import { GENRES, LANES, REGIONS, yearChoices } from './taxonomy';
 import { CHANNEL_FALLBACK_COLLECTIONS, PAGE_SIZE, channelCursor, channelRows, fallbackItems, nextChannelCursor } from './channel';
 import { hotQueries, loadHotSearches } from './hot-search';
@@ -56,6 +56,8 @@ const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms
 const endpoint = (path: string, params: Record<string, string | number> = {}) => `${BASE}/${path}${Object.keys(params).length ? `?${new URLSearchParams(Object.entries(params).map(([key, value]) => [key, String(value)]))}` : ''}`;
 
 interface SourceOptions {
+  historyListing?: (id: string) => CatalogueIdentity | undefined;
+  findCredits?: FindCredits;
   imageUrl: (url: string) => string;
   cacheDir?: string;
   fetch?: typeof globalThis.fetch;
@@ -106,8 +108,12 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
   }
 
   getWarnings() { return structuredClone(this.warnings); }
+  async cachedListing(id: string) {
+    await this.store.ready;
+    return this.store.get(id)?.item;
+  }
   getMetadata(id: string) {
-    const record = this.store.get(`db-${subjectId(id)}`);
+    const record = this.store.get(mediaKey(id));
     return record ? { kind: record.kind, totalEpisodes: record.totalEpisodes, aliases: record.aliases } : undefined;
   }
   async flush() { await Promise.all([this.store.flush(), this.homeSave, this.channelSave]); }
@@ -313,9 +319,10 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
   }
   /** `heroMovies` are the films for the featured titles when their own shelf is not shown yet. */
   private feed(lists: HomeLists, heroMovies: MediaItem[] = lists.movies): HomeFeed {
-    const show = (items: MediaItem[]) => items.map(item => this.present(item));
+    const show = (items: MediaItem[]) => recommendedItems(items, this.store).map(item => this.present(item));
     const tv = show(lists.tv), movies = show(lists.movies);
-    const hero = [...tv.slice(0, 3), ...show(heroMovies.slice(0, 2))].filter(it => it.poster || it.backdrop);
+    const featured = heroMovies === lists.movies ? movies : show(heroMovies);
+    const hero = [...tv.slice(0, 3), ...featured.slice(0, 2)].filter(it => it.poster || it.backdrop);
     const boards = [
       { title: dataCopy.rankTv, more: '/channel/tv', items: show(lists.tvRank) },
       { title: dataCopy.rankMovie, more: '/channel/movie', items: show(lists.movieRank) },
@@ -368,9 +375,12 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
     } catch { /* No saved page: the first read answers. */ }
   }
 
-  private async chartItems(collection: string, count = 10): Promise<MediaItem[]> {
+  private async readChart(collection: string, count: number): Promise<MediaItem[]> {
     const values = await this.http.json(endpoint(`subject_collection/${collection}/items`, { start: 0, count }), LIST_TTL, value => requiredArray(value, 'subject_collection_items'));
     return this.keep(values.flatMap(value => normalize(value) ?? []));
+  }
+  private async chartItems(collection: string, count = 10): Promise<MediaItem[]> {
+    return recommendedItems(await this.readChart(collection, count), this.store);
   }
   private saveChannels() {
     const directory = this.options.cacheDir;
@@ -405,13 +415,13 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
     const collections = CHANNEL_FALLBACK_COLLECTIONS[type][sort];
     for (const collection of collections) {
       try {
-        const rows = await this.chartItems(collection, PAGE_SIZE);
+        const rows = await this.readChart(collection, PAGE_SIZE);
         if (rows.length) {
           const items = fallbackItems(rows, sort);
           this.channelLists.set(`${type}:${sort}`, { at: Date.now(), items });
           this.saveChannels();
           this.warn({ code: 'PARTIAL', operation: `channel:${type}:fallback`, message: `Serving ${collection} while recommend endpoint is slow`, at: Date.now() });
-          return { items, next: null };
+          return { items: recommendedItems(items, this.store), next: null };
         }
       } catch { /* Try next fallback collection or cached list. */ }
     }
@@ -420,7 +430,7 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
       ?? (sort === 'hot' ? this.homeLists?.lists[CHANNEL_HOME_PART[type]] : undefined);
     if (cached?.length) {
       this.warn({ code: 'CACHED', operation: `channel:${type}:cached`, message: 'Showing saved channel titles while upstream is slow', at: Date.now() });
-      return { items: cached, next: null };
+      return { items: recommendedItems(cached, this.store), next: null };
     }
     return undefined;
   }
@@ -479,10 +489,11 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
       this.channelLists.set(`${type}:${query.sort}`, { at: Date.now(), items });
       this.saveChannels();
     }
-    return { items, next: nextChannelCursor(state) };
+    return { items: recommendedItems(items, this.store), next: nextChannelCursor(state) };
   }
 
   async detail(id: string): Promise<Detail> {
+    if (isCatalogueId(id)) return this.subject(id);
     const rawId = subjectId(id);
     const existing = this.flights.get(rawId);
     if (existing) return existing;
@@ -499,16 +510,30 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
    */
   private async readSubject(rawId: string, signal?: AbortSignal) {
     await this.store.ready;
-    const known = this.store.get(`db-${rawId}`);
-    const result = await readListedSubject(known, kind => this.http.json(endpoint(`${kind}/${rawId}`), DETAIL_TTL, value => {
-      const record = normalize(value, kind);
-      if (!record || record.item.id !== `db-${rawId}`) throw new DataError('NOT_FOUND', 'Douban subject not found');
-      return { record };
-    }, false, DETAIL_TTL, signal), signal);
+    const id = 'db-' + rawId;
+    const known = this.store.get(id);
+    const result = await readListedSubject(known, kind => this.http.json(endpoint(`${kind}/${rawId}`), DETAIL_TTL,
+      value => parseSubject(value, kind, rawId), false, DETAIL_TTL, signal), signal, async missingTvDetail => {
+      const record = await recoverSeries(id, this.options.historyListing?.(id), this.options.findCredits,
+        missingTvDetail ? undefined : this.readFilmography, signal);
+      if (record) this.store.set([record]);
+      return this.store.get(id);
+    });
     if (result.fromListing) this.warn({ code: 'CACHED', operation: 'subject:' + rawId, message: 'Showing saved metadata', at: Date.now() });
     return result;
   }
   async subject(id: string, signal?: AbortSignal): Promise<MediaItem> {
+    if (isCatalogueId(id)) {
+      await this.store.ready;
+      signal?.throwIfAborted();
+      const record = this.store.get(id);
+      if (record) return this.present(record.item);
+      const listing = this.options.historyListing?.(id);
+      const restored = listing && normalize({ ...listing, id, type: 'tv' }, 'tv', true);
+      if (!restored) throw new DataError('NOT_FOUND', 'Catalogue listing no longer available');
+      if (listing.hideFromRecommendations) restored.item.hideFromRecommendations = true;
+      return (await this.remember([restored]))[0];
+    }
     const { record: detail, fromListing } = await this.readSubject(subjectId(id), signal);
     if (fromListing) return this.present(detail.item);
     if (detail.item.cast) detail.item.cast = detail.item.cast.slice(0, LEAD_ACTORS);
@@ -553,12 +578,14 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
   }
 
   async related(id: string): Promise<MediaItem[]> {
+    if (isCatalogueId(id)) return [];
     const rawId = subjectId(id);
     await this.store.ready;
     if (!this.store.get(`db-${rawId}`)) await this.subject(rawId);
     const kind = this.store.get(`db-${rawId}`)!.kind;
     const values = await this.http.json(endpoint(`${kind}/${rawId}/recommendations`, { count: 14 }), LIST_TTL, value => requiredArray(value)).catch(optionalRecommendations);
-    return this.remember(values.flatMap(value => normalize(value, kind) ?? []).filter(value => value.item.id !== `db-${rawId}`).slice(0, 14));
+    const items = await this.keep(values.flatMap(value => normalize(value, kind) ?? []).filter(value => value.item.id !== `db-${rawId}`).slice(0, 14));
+    return recommendedItems(items, this.store).map(item => this.present(item));
   }
 
   async byIds(ids: string[]): Promise<MediaItem[]> {
@@ -692,13 +719,18 @@ export class DoubanDataSource implements Omit<DataSource, 'playback'> {
   async search(query: string): Promise<MediaItem[]> {
     return (await this.searchResults(query)).items;
   }
-  async searchResults(query: string, findCredits?: FindCredits): Promise<SearchResults> {
+  async searchResults(query: string, findCredits?: FindCredits, preview?: (results: SearchResults) => void): Promise<SearchResults> {
     const q = this.searchQuery(query);
     if (!q) return { items: [] };
-    const rows = await this.searchTitlesRows(q, false);
+    const rows = await this.searchTitlesRows(q, false).catch((warning): SearchRows => {
+      if (!findCredits || !missingMetadata(warning)) throw warning;
+      return { values: [], people: [], warning };
+    });
     await this.store.ready;
     const matches = await filmographySearch(q, rows, this.store.values(), this.readFilmography,
-      rows.warning ? undefined : findCredits, (name, signal) => this.searchRows(name, 50, true, 12, signal));
+      findCredits, (name, signal) => this.searchRows(name, 50, true, 12, signal),
+      preview && (async titles => preview(searchResponse(await this.remember(titles), rows.warning))));
+    for (const entry of matches.rejected ?? []) this.store.discard(entry);
     const result = searchResponse(await this.remember(uniqueTitles(matches.values)), rows.warning ?? matches.warning);
     if (matches.actors) result.actors = matches.actors;
     return result;

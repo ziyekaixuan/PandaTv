@@ -31,6 +31,10 @@ export interface MediaItem {
   backdrop: string | null
 
   // ── 可能没有 ──
+  /** 仅限制推荐位。主动搜索、详情和个人片库仍可访问。 */
+  hideFromRecommendations?: boolean
+  /** 详情缺失时，由独立片源共同确认的剧集。 */
+  catalogueFallback?: true
   /** 原名 / 外文名。只在详情页显示 */
   originalTitle?: string
   year?: number
@@ -198,8 +202,12 @@ export interface DataSource {
 // ───────────────────────── 本机状态 ─────────────────────────
 // 收藏、历史、搜索记录、设置都存在本机（zustand persist），不经过数据源。
 
+/** A db- fallback is a search hint only. Resolve it again on the receiving device. */
+export type CatalogueIdentity = { title: string; year: number; catalogueFallback?: true; hideFromRecommendations?: true }
+
 /** 一部片子只有一条历史：记录看到第几集的第几秒 */
 export interface HistoryEntry {
+  catalogue?: CatalogueIdentity
   episodeKey?: string
   id: string
   /** 第几集，从 1 开始。单片固定为 1 */
@@ -213,6 +221,8 @@ export interface HistoryEntry {
 }
 
 export interface Settings {
+  /** This device may exchange viewing history on its local network. Off by default. */
+  lanHistory?: boolean
   /** 自动播放下一集 */
   autoNext: boolean
   /** 自动跳过片头片尾 */
@@ -243,6 +253,7 @@ export interface Settings {
 export interface UserState {
   /** 收藏的片子 id，新的在前 */
   favorites: string[]
+  favoriteListings: Record<string, CatalogueIdentity>
   /** 观看历史，新的在前 */
   history: HistoryEntry[]
   /** 最近搜索，新的在前，最多 8 条 */

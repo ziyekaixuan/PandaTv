@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "maxInstances": 3,
+  "maxPerProfile": 1,
+  "profiles": {
+    "tv": {
+      "name": "Panda TV QA",
+      "aliases": ["Panda TV Replay QA"],
+      "androidVersion": "15",
+      "resolution": { "width": 1920, "height": 1080, "dpi": 280 },
+      "orientation": "landscape",
+      "settings": { "max_frame_rate": 60, "vm_cpu": 4, "vm_mem": 6 }
+    },
+    "mobile": {
+      "name": "Panda Mobile QA",
+      "aliases": ["Panda Phone QA", "Panda Android QA"],
+      "androidVersion": "15",
+      "resolution": { "width": 1080, "height": 1920, "dpi": 480 },
+      "orientation": "portrait",
+      "settings": { "max_frame_rate": 60, "vm_cpu": 4, "vm_mem": 6 }
+    },
+    "hd": {
+      "name": "Panda HD QA",
+      "aliases": ["Panda Tablet QA"],
+      "androidVersion": "15",
+      "resolution": { "width": 2560, "height": 1440, "dpi": 360 },
+      "orientation": "landscape",
+      "settings": { "max_frame_rate": 60, "vm_cpu": 4, "vm_mem": 6 }
+    }
+  }
+}

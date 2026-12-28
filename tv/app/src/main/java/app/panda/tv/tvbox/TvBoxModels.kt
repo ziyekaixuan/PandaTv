@@ -105,6 +105,8 @@ data class TvBoxVod(
     val playUrl: String = "",
     val tag: String = "",
     val siteKey: String = "",
+    val doubanId: String = "",
+    val vodClass: String = "",
 )
 
 data class TvBoxHomeResult(

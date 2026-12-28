@@ -16,6 +16,7 @@ import app.panda.tv.data.DoubanDataSource
 import app.panda.tv.data.TitleSearchIndex
 import app.panda.tv.image.ImageLoader
 import app.panda.tv.net.TlsCompat
+import app.panda.tv.net.LanHistory
 import app.panda.tv.playback.PlaybackService
 import app.panda.tv.playback.RuleCalibration
 import app.panda.tv.playback.RuleCalibrationLoader
@@ -60,6 +61,25 @@ class PandaTvApp : Application() {
         private set
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val historyLan by lazy { LanHistory(this, userStore::exchangeHistory) }
+    @Volatile private var historyVisible = false
+    private val historyLock = Any()
+
+    fun updateHistorySharing(visible: Boolean = historyVisible) {
+        historyVisible = visible
+        appScope.launch(Dispatchers.IO) { runCatching { configureSharing() } }
+    }
+
+    private fun configureSharing() = synchronized(historyLock) {
+        if (historyVisible && runCatching { userStore.get().settings.lanHistory }.getOrDefault(false)) {
+            historyLan.start()
+        } else historyLan.stop()
+    }
+
+    fun syncHistory(): LanHistory.Result {
+        configureSharing()
+        return historyLan.sync()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -75,17 +95,23 @@ class PandaTvApp : Application() {
         WebView.setWebContentsDebuggingEnabled(applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
 
         val metaDir = File(filesDir, "cache").apply { mkdirs() }
-        userStore = UserStore(File(filesDir, "user-state.json"))
+        userStore = UserStore(File(filesDir, "user-state.json")) { id -> douban.cachedListing(id) }
         channelFilters = ChannelFilterStore(File(filesDir, "channel-filters.json"))
         userWriter = UserStateWriter(userStore, appScope, onCommitted = { action, _ ->
+            if (action is StateAction.UpdateSettings && action.lanHistory != null) updateHistorySharing()
             if (action is StateAction.UpdateSettings) PlaybackPreferences.defaultsSaved(action)
         })
-        douban = DoubanDataSource(cacheDir = metaDir, titleIndex = {
+        douban = DoubanDataSource(cacheDir = metaDir, historyCredits = { playback.findCredits(it) }, historyListing = { id ->
+            userStore.get().savedListing(id)
+        }, titleIndex = {
             val dictionary = assets.open("search-initials.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
             val titles = assets.open("search-titles.tsv").bufferedReader(Charsets.UTF_8).use { it.readText() }
             TitleSearchIndex(dictionary, titles)
         }, onSearchDiagnostic = { event -> Log.i("PandaTV", "[search] $event") }) { w ->
             Log.w("PandaTV", "[douban] ${w.operation}: ${w.code} (${w.message})")
+        }
+        appScope.launch(Dispatchers.IO) {
+            runCatching { userStore.restoreFavoriteListings() }.onFailure { Log.w("PandaTV", "无法恢复收藏信息", it) }
         }
         val sourceRules = RemoteSourceRules(appScope, File(filesDir, "default-sources-v1.json"),
             report = { Log.i("PandaTV", "[rules] $it") },

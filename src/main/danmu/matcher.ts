@@ -149,7 +149,10 @@ export function scoreCandidate(
   if (querySeason !== null) {
     if (candSeason === querySeason) score += 25
     else if (querySeason === 1 && candSeason === null) score += 15
-    else if (candSeason !== null && candSeason !== querySeason) score -= 60
+    else if (candSeason !== null && candSeason !== querySeason) {
+      if (type === 'variety') return -1
+      score -= 60
+    }
   } else if (candSeason !== null && candSeason > 1) {
     score -= 20
   }
@@ -172,14 +175,83 @@ export function scoreCandidate(
   return score
 }
 
+// A short label can carry the air date while only the long title identifies the part.
+export function varietyEpisodeTitle(...fields: unknown[]): string {
+  const titles = fields.map(value => String(value ?? '').trim()).filter(Boolean)
+  return [...new Set(titles)].join(' ')
+}
+
+// A provider's sequence number often counts previews and both halves separately.
+// Read the issue label before considering that number or the playlist position.
+function issueLabel(title: string) {
+  const text = sanitizeSearchKeyword(title).normalize('NFKC')
+    .replace(/(20\d{2})[-./年](\d{1,2})[-./月](\d{1,2})日?/, (_, year, month, day) =>
+      year + month.padStart(2, '0') + day.padStart(2, '0'))
+  const date = /(?:^|\D)(20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))(?!\d)/.exec(text)?.[1]
+  const issue = /(?:^|\D)(\d{1,4}|[零一二两三四五六七八九十百]+)\s*期/.exec(text)?.[1]
+  const edition = /先导|加更|预告|花絮|纯享|番外|特辑|特别篇|彩蛋|抢先|衍生|幕后|未播|加长|会员专享|精编|速看/.exec(text)?.[0]
+  // Require a boundary after a bare part so “第2期：下乡体验” stays a whole episode.
+  const part = /[(【\[]\s*([上中下])(?:半[场集部]|篇|集|部)?\s*[)】\]]/.exec(text)?.[1]
+    ?? /(?:^|期|集|先导片?|加更版?|20\d{6})[\s·:_.-]*([上中下])(?=$|[\s:·,。!_.(【\[-]|半[场集部]|篇|集|部|加更)/.exec(text)?.[1]
+  return { date, number: issue ? convertChineseNumber(issue) : undefined, part, edition, title: stripNonTitleChars(text) }
+}
+
+function matchIssue(links: DanmuEpisodeLink[], episode: number, wanted: ReturnType<typeof issueLabel>): DanmuEpisodeLink | undefined {
+  const counter = /^(?:第|ep?)?(\d{1,4})集?$/.exec(wanted.title)
+  const number = !wanted.title ? episode : counter ? Number(counter[1]) : wanted.number
+  const candidates = links.map(link => ({ link, label: issueLabel(link.title) }))
+  // Generic episode counters are useful only if the source has no actual issue numbers.
+  const wholeIssue = number !== undefined && !wanted.date && !wanted.part && !wanted.edition
+  if (wholeIssue && !candidates.some(({ label }) => label.number !== undefined)) {
+    const main = candidates.filter(({ label }) => !label.edition && !label.part)
+    const explicit = main.filter(({ link }) => extractEpisodeNumberFromTitle(link.title) === number)
+    if (explicit.length) return explicit.length === 1 ? explicit[0]!.link : undefined
+    // In a mixed list the provider's sequence also counts previews, extras and split parts.
+    if (main.length !== links.length || main.some(({ link }) => extractEpisodeNumberFromTitle(link.title) !== null)) return undefined
+    const numbered = main.filter(({ link }) => link.number === number)
+    if (numbered.length) return numbered.length === 1 ? numbered[0]!.link : undefined
+    return links.every(link => link.number === null) ? links[number - 1] : undefined
+  }
+
+  let best: DanmuEpisodeLink | undefined
+  let bestScore = 0
+  for (const { link, label } of candidates) {
+    if (wanted.part !== label.part || wanted.edition !== label.edition) continue
+    if (wanted.date && label.date && wanted.date !== label.date) continue
+    if (number !== undefined && label.number !== undefined && number !== label.number) continue
+
+    // Prefer an exact title, then matching date + issue, then a single shared identifier.
+    const sameDate = wanted.date && wanted.date === label.date
+    const sameIssue = number !== undefined && number === label.number
+    const exact = wanted.title.length > 0 && wanted.title === label.title
+    const named = !wanted.date && number === undefined && wanted.title.length >= 3 && label.title.includes(wanted.title)
+    const score = exact ? 4 : (sameDate ? 2 : 0) + (sameIssue || named ? 1 : 0)
+    if (score > bestScore) {
+      bestScore = score
+      best = link
+    } else if (score === bestScore && best?.url !== link.url) {
+      // A tie is safer to resolve by trying the next provider than by guessing a part.
+      best = undefined
+    }
+  }
+  return best
+}
+
 export function pickEpisodeLink(
   links: DanmuEpisodeLink[],
   episode: number,
   episodeTitle?: string,
   isMovie = false,
+  isVariety?: boolean,
 ): DanmuEpisodeLink | undefined {
   if (!links.length) return undefined
-  if (isMovie || (episode === 1 && links.length === 1)) return links[0]
+  if (isMovie) return links[0]
+
+  if (isVariety !== false) {
+    const wanted = issueLabel(episodeTitle ?? '')
+    if (isVariety || wanted.number !== undefined || wanted.date) return matchIssue(links, episode, wanted)
+  }
+  if (episode === 1 && links.length === 1) return links[0]
 
   if (episodeTitle) {
     const cleanTarget = stripNonTitleChars(episodeTitle)

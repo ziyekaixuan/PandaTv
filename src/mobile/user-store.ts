@@ -63,6 +63,7 @@ export function mobileUserStore(): PandaBridge['user'] {
     }),
     dispatch: action => run(async () => {
       const next = reduceUser(await load(), action)
+      if (state === next) return parseUserState(JSON.stringify(next))
       return persist(next, encoded => storageWrite(backupKey, saved ?? encoded))
     }),
     subscribe: listener => {

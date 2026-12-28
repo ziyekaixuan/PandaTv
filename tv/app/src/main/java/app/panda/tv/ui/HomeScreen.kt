@@ -107,6 +107,10 @@ class HomeScreen(ctx: Context, nav: Navigator, saved: android.os.Bundle? = null)
             feed = null
             load()
         } else if (feed != null) {
+            nav.app.douban.cachedHome(domestic)?.let {
+                feed = it
+                syncBlocks()
+            }
             refreshContinue()
         }
         startHeroAutoCycle()
@@ -183,7 +187,8 @@ class HomeScreen(ctx: Context, nav: Navigator, saved: android.os.Bundle? = null)
     private fun refreshContinue() {
         continueJob?.cancel()
         if (!visible) return
-        val entries = Rules.continuing(nav.app.userStore.get().history).take(14)
+        val entries = Rules.continuing(nav.app.userStore.get().history)
+            .filterNot { it.catalogue?.hideFromRecommendations == true }.take(14)
         if (entries.isEmpty()) {
             if (continuePairs.isNotEmpty()) {
                 continuePairs = emptyList()
@@ -195,7 +200,7 @@ class HomeScreen(ctx: Context, nav: Navigator, saved: android.os.Bundle? = null)
             val items = runCatching { nav.app.douban.byIds(entries.map { it.id }) }.getOrNull() ?: return@launch
             ensureActive()
             if (destroyed) return@launch
-            val map = items.associateBy { it.id }
+            val map = items.filterNot { it.hideFromRecommendations }.associateBy { it.id }
             continuePairs = entries.mapNotNull { h -> map[h.id]?.let { enrichEpisodes(it) to h } }
             syncBlocks()
 
@@ -399,7 +404,7 @@ class HomeScreen(ctx: Context, nav: Navigator, saved: android.os.Bundle? = null)
             outer.primaryFocusTarget = primaryButton
             card.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h)
             card.setBackgroundColor(Theme.INK_950)
-            for (layer in listOf(previousArt, backdrop)) {
+            for (layer in listOf(backdrop, previousArt)) {
                 card.addView(layer, FrameLayout.LayoutParams(artWidth, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END))
             }
 
@@ -541,14 +546,26 @@ class HomeScreen(ctx: Context, nav: Navigator, saved: android.os.Bundle? = null)
             if (currentItems.isEmpty()) return
             val item = currentItems[heroIndex.coerceIn(0, currentItems.lastIndex)]
             heroId = item.id
-            if (animate && TvMotion.enabled(ctx) && backdrop.drawable != null) {
-                previousArt.animate().cancel()
-                previousArt.setImageDrawable(backdrop.drawable.constantState?.newDrawable(ctx.resources)?.mutate())
-                previousArt.alpha = 1f
-                previousArt.animate().alpha(0f).setDuration(220L).setInterpolator(Theme.decelerate)
-                    .withEndAction { previousArt.setImageDrawable(null) }.start()
+            // Keep the last decoded picture above the loading slot. A second press
+            // can arrive before either the large image or its fallback has loaded.
+            val motion = animate && TvMotion.enabled(ctx)
+            previousArt.animate().cancel()
+            if (!animate) previousArt.setImageDrawable(null)
+            else backdrop.drawable?.constantState?.let {
+                previousArt.setImageDrawable(it.newDrawable(ctx.resources).mutate())
             }
-            nav.app.images.loadBackdrop(backdrop, item, artWidth, card.layoutParams.height)
+            previousArt.alpha = 1f
+            nav.app.images.loadBackdrop(backdrop, item, artWidth, card.layoutParams.height) { ready ->
+                if (previousArt.drawable != null) {
+                    // A single crossfade also works for synchronous memory hits.
+                    backdrop.animate().cancel()
+                    backdrop.alpha = 1f
+                    if (ready && motion && card.isShown) {
+                        previousArt.animate().alpha(0f).setDuration(210L).setInterpolator(Theme.settle)
+                            .withEndAction { previousArt.setImageDrawable(null) }.start()
+                    } else previousArt.setImageDrawable(null)
+                }
+            }
             categoryTv.text = "${Copy.Nav.of(item.type)}精选"
             titleTv.text = item.title
             val s = Rules.scoreText(item)
@@ -563,11 +580,10 @@ class HomeScreen(ctx: Context, nav: Navigator, saved: android.os.Bundle? = null)
                 nav.openPlayer(item.id)
             }
             detailBtn.setOnClickListener { nav.openDetail(item.id) }
-            if (animate && TvMotion.enabled(ctx)) {
-                titleTv.animate().cancel()
-                titleTv.alpha = 0.35f
-                titleTv.animate().alpha(1f).setDuration(140L).setInterpolator(Theme.decelerate).start()
-            }
+            titleTv.animate().cancel()
+            titleTv.alpha = 1f
+            titleTv.translationY = 0f
+            if (motion) Theme.reveal(titleTv, Theme.dp(ctx, 3))
         }
     }
 

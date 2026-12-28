@@ -34,6 +34,17 @@ it('rejects another regional adaptation even when its title, season and misrepor
   expect(matchRecord(item, { ...raw, vod_name: '三体', type_name: '国产剧', vod_area: '内地' })).toEqual({})
 })
 
+it('accepts a conflicting series year only with the same subject, title, season, category and compatible region', () => {
+  const record = { ...raw, vod_douban_id: '26647087', vod_name: item.title, type_name: '国产剧', vod_year: 2025, vod_area: '内地' }
+  expect(matchRecord(item, record)).toEqual({})
+  expect(matchRecord({ ...item, year: 2025 }, { ...record, vod_year: 2023, vod_douban_id: 26647087 })).toEqual({})
+  for (const change of [{ vod_douban_id: undefined }, { vod_douban_id: 0 }, { vod_douban_id: '123' },
+    { vod_name: '三体第二季' }, { vod_name: '三体花絮' }, { type_name: '电影' }, { type_name: '伦理剧' },
+    { vod_class: '情色' }, { vod_area: '美国' }]) {
+    expect(matchRecord(item, { ...record, ...change })).toBeUndefined()
+  }
+})
+
 it('retains coproductions, common country aliases and missing or unrecognized country metadata', () => {
   expect(matchRecord({ ...item, region: '中国大陆 / 中国香港' }, { ...raw, vod_area: '香港' })).toEqual({})
   expect(matchRecord(item, { ...raw, vod_area: '中国台湾 / 中国大陆' })).toEqual({})

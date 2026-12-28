@@ -1,7 +1,9 @@
 package app.panda.tv.playback
 
 import app.panda.tv.data.CatalogueCredit
+import app.panda.tv.data.CatalogueSeries
 import app.panda.tv.model.Adult
+import app.panda.tv.model.CatalogueIdentity
 import app.panda.tv.model.Availability
 import app.panda.tv.model.Copy
 import app.panda.tv.model.Json
@@ -48,6 +50,7 @@ import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.text.Normalizer
+import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -127,6 +130,8 @@ data class RawVod(
     val vodPlayFrom: String?,
     val vodPlayUrl: String?,
     val vodArea: String? = null,
+    val vodDoubanId: String? = null,
+    val tags: String = "",
 )
 
 object PlaybackMatchers {
@@ -140,6 +145,7 @@ object PlaybackMatchers {
     private val SEASON_NUM_RE = Regex("^(.*\\D)(\\d{1,2})$")
     private val EP_RANGE_RE = Regex("^(.+?)\\s*第?\\s*(\\d{1,4})\\s*[-—~至]\\s*(\\d{1,4})\\s*[集话]$")
     private val NOT_FEATURE_RE = Regex("预告|解说|花絮|幕后|速看|精彩片段")
+    private val SUBJECT_ID_RE = Regex("[1-9][0-9]{0,15}")
     private val REGION_NOTE_RE = Regex("\\s*[（(][^（()）]{1,8}[)）]$")
     private val SEARCH_SEASON_RE = Regex("\\s*(?:第[一二两三四五六七八九十\\d]{1,3}季|season\\s*\\d{1,2}|(?<=\\D)\\d{1,2})$", RegexOption.IGNORE_CASE)
     private val SEARCH_CHUNK_RE = Regex("[\\s·・:：!！?？,，。.'\"“”‘’《》【】\\[\\]（）()_\\-—~△]+")
@@ -183,6 +189,25 @@ object PlaybackMatchers {
 
     fun normalizedTitle(raw: String): String =
         LANGUAGE_RE.replace(squash(raw), "")
+
+    fun catalogueId(titleKey: String, year: Int): String {
+        val identity = "$titleKey\n$year"
+        return "vod-" + MessageDigest.getInstance("SHA-256").digest(identity.toByteArray(Charsets.UTF_8)).toHexString().take(24)
+    }
+
+    fun catalogueIdentity(item: MediaItem) = catalogueIdentity(item.id, item.title, item.year,
+        item.catalogueFallback, item.hideFromRecommendations)
+
+    fun catalogueIdentity(id: String, title: String?, year: Int?, fallback: Boolean = false, hidden: Boolean = false): CatalogueIdentity? {
+        val confirmed = fallback && id.matches(Regex("""db-[1-9]\d{0,15}"""))
+        if ((!confirmed && !id.startsWith("vod-")) || title.isNullOrBlank() || title.length > 300 || year == null ||
+            year !in 1900..2099 || Adult.shelf(title)) return null
+        val key = normalizedTitle(title)
+        if (key.isEmpty() || (!confirmed && catalogueId(key, year) != id)) return null
+        return CatalogueIdentity(title.trim(), year, confirmed, hidden)
+    }
+
+    fun isExtra(name: String, shelf: String) = NOT_FEATURE_RE.containsMatchIn("$name $shelf")
 
     fun titleKey(raw: String): TitleKey {
         val flat = squash(raw)
@@ -266,6 +291,9 @@ object PlaybackMatchers {
 
         if (named(item.title)) {
             if (item.year != null && year != null && item.year != year) {
+                if (type == MediaType.TV && item.type == MediaType.TV && year in 1900..2099 &&
+                    raw.vodDoubanId?.matches(SUBJECT_ID_RE) == true && item.id == "db-${raw.vodDoubanId}" &&
+                    !Adult.shelf(raw.tags)) return RecordMatch()
                 return if (abs(item.year - year) == 1 && type == item.type) RecordMatch(weak = true) else null
             }
             if (type != item.type && hints.single != true && (item.type == MediaType.TV || item.type == MediaType.ANIME)) {
@@ -332,6 +360,11 @@ object PlaybackMatchers {
     private fun hasEpisodeNumber(episode: Episode, entries: Int): Boolean {
         val n = episode.number ?: return false
         return n in 1..10000 && (n <= entries * 3 + 10 || explicitEpisode.matches(episode.title))
+    }
+
+    fun uniqueNumberedEpisode(line: Line, number: Int, plan: Numbering): Episode? {
+        if (plan.numeric) return plan.byNumber[number]
+        return line.episodes.singleOrNull { it.number == number && hasEpisodeNumber(it, line.episodes.size) }
     }
 
     fun parseLines(from: String, value: String, base: URI? = null): List<Line> {
@@ -859,30 +892,82 @@ class PlaybackService(
 
     fun knownAvailability(itemId: String): Availability? = synchronized(lock) { episodeCatalogues[itemId] }
 
+    private data class CreditRow(
+        val host: String, val id: String?, val name: String, val year: Int?, val tv: Boolean,
+        val cast: List<String>, val genres: List<String>, val exact: Boolean,
+    )
+
     suspend fun findCredits(query: String): List<CatalogueCredit> = withCurrentRoutes {
         val resolver = customRoutes
         val enabled = resolver?.enabledRouteOrder()?.contains(null) ?: (resolver?.usesBuiltInRoutes() != false)
         val title = PlaybackMatchers.normalizedTitle(query)
         if (!enabled || title.isEmpty()) return@withCurrentRoutes emptyList()
-        val sources = loadSuggestionRules().sources.filter { it.enabled }.take(2)
-        coroutineScope {
-            sources.map { source -> async {
-                quickListing(1900L) {
+        val sources = loadSuggestionRules().sources.filter { it.enabled }
+        val restricted = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val blockedTitle = AtomicBoolean()
+        val replied = AtomicBoolean()
+        suspend fun batch(start: Int, count: Int, timeout: Int) = coroutineScope {
+            sources.drop(start).take(count).map { source -> async {
+                quickListing(timeout.toLong()) {
                     val url = apiUrl(source.api, mapOf("ac" to "detail", "wd" to query, "pg" to "1"))
-                    Json.list(getCatalogueJson(url, 1900)["list"]).take(30).flatMap { raw ->
+                    val host = URI(url).host.lowercase(Locale.US)
+                    val listing = getCatalogueJson(url, timeout)["list"]
+                    if (listing is List<*>) replied.set(true)
+                    Json.list(listing).take(30).mapNotNull { raw ->
                         val row = Json.row(raw)
                         val vod = parseVod(raw)
-                        val id = row["vod_douban_id"]?.toString().orEmpty()
-                        if (vod.vodId in source.excludedRecordIds || Adult.shelf(vod.typeName.orEmpty()) ||
-                            PlaybackMatchers.normalizedTitle(vod.vodName.orEmpty()) != title || !id.matches(Regex("[1-9][0-9]{0,15}"))) {
-                            return@flatMap emptyList()
+                        val name = vod.vodName?.trim() ?: return@mapNotNull null
+                        val shelf = vod.typeName.orEmpty()
+                        val tags = vod.tags
+                        if (vod.vodId in source.excludedRecordIds) return@mapNotNull null
+                        val year = vod.vodYear?.trim()?.takeIf { it.matches(Regex("(?:19|20)[0-9]{2}")) }?.toInt()
+                        val plain = PlaybackMatchers.normalizedTitle(name)
+                        val matches = plain == title || (year != null && plain == title + year)
+                        if (Adult.shelf(shelf) || Adult.shelf(tags) || Adult.shelf(name)) {
+                            vod.vodDoubanId?.let { restricted.add("db-$it") }
+                            if (matches) blockedTitle.set(true)
+                            return@mapNotNull null
                         }
-                        Json.text(row["vod_actor"]).orEmpty().split(',', '，', '、', '/', '|').take(3)
-                            .map { it.trim() }.filter { it.length in 2..100 }.map { CatalogueCredit("db-$id", it) }
+                        if (!matches || PlaybackMatchers.isExtra(name, shelf)) return@mapNotNull null
+                        val rawId = vod.vodDoubanId.orEmpty()
+                        if (!rawId.matches(Regex("(?:0|[1-9][0-9]{0,15})?"))) return@mapNotNull null
+                        val id = rawId.takeUnless { it.isEmpty() || it == "0" }?.let { "db-$it" }
+                        val cast = Json.text(row["vod_actor"]).orEmpty().split(',', '，', '、', '/', '|').take(3)
+                            .map { it.trim() }.filter { it.length in 2..100 }
+                        val genres = tags.split(Regex("""[\s,，、/|]+""")).filter { it.matches(Regex("""(?i)[\u3400-\u9fff]{2,8}|BL|GL""")) }
+                        val tv = year != null && PlaybackMatchers.classifySourceType(shelf) == MediaType.TV
+                        CreditRow(host, id, name, year, tv, cast, genres, plain == title)
                     }
                 }
             } }.flatMap { it.await() }
         }
+        val rows = batch(0, 2, if (sources.size > 2) 1100 else 2500).toMutableList()
+        fun credits(allowLocal: Boolean) = rows.flatMap { entry ->
+            if (entry.cast.isEmpty()) return@flatMap emptyList()
+            val sameYear = rows.filter { it.tv && it.year == entry.year }
+            val id = entry.id ?: run {
+                if (!allowLocal || blockedTitle.get() || !entry.tv || !entry.exact || entry.genres.isEmpty() ||
+                    sameYear.none { it.host != entry.host && it.exact } || rows.any { it.tv && it.id != null }) {
+                    return@flatMap emptyList()
+                }
+                PlaybackMatchers.catalogueId(title, entry.year ?: return@flatMap emptyList())
+            }
+            val label = sameYear.firstOrNull { it.exact }?.name
+            val hostCount = sameYear.distinctBy { it.host }.size
+            val series = if (entry.tv && id !in restricted && label != null && entry.year != null && hostCount >= 2 &&
+                sameYear.none { it.id != null && it.id != id }) {
+                CatalogueSeries(label, entry.year, sameYear.flatMap { it.genres }.distinct().take(8), entry.cast, hostCount)
+            } else null
+            entry.cast.map { CatalogueCredit(id, it, series) }
+        }
+        val first = credits(sources.size <= 2)
+        val currentYear = Calendar.getInstance().get(Calendar.YEAR)
+        if (sources.size <= 2 || first.any { it.series != null && it.series.year <= currentYear } || (rows.isNotEmpty() && rows.none { it.tv })) {
+            return@withCurrentRoutes first
+        }
+        // Only widen discovery when neither preferred catalogue answered.
+        rows.addAll(batch(2, if (replied.get()) 3 else 7, 2000))
+        credits(true)
     }
 
     private data class Suggestion(val item: MediaItem, val hints: WorkHints, val key: String)
@@ -1113,8 +1198,12 @@ class PlaybackService(
             val count = numbers.maxOrNull() ?: 0
             Availability(episodes = count.takeIf { it > 0 }, episodeNumbers = numbers.takeIf { it.size < count })
         } else {
-            Availability(episodes = plan.count.takeIf { it > 0 }, episodeTitles = if (plan.titled) line.episodes.map { it.title } else null,
-                episodeKeys = line.positionalKeys)
+            Availability(
+                episodes = plan.count.takeIf { it > 0 },
+                episodeTitles = if (plan.titled) line.episodes.map { it.title } else null,
+                episodeKeys = line.positionalKeys,
+                danmuTitles = if (!plan.titled && item.type == MediaType.VARIETY) line.episodes.map { it.title } else null,
+            )
         }
         synchronized(lock) {
             if (search.version == routeVersion) {
@@ -1282,11 +1371,8 @@ class PlaybackService(
                 val isTvBox = line.episodes.firstOrNull()?.format == "tvbox"
                 val target = when {
                     single -> if (episode == 1) line.episodes.firstOrNull() else null
-                    plan?.numeric == true -> when {
-                        other.numeric -> other.byNumber[number]
-                        isTvBox && number in 1..line.episodes.size -> line.episodes[number - 1]
-                        else -> null
-                    }
+                    plan?.numeric == true -> PlaybackMatchers.uniqueNumberedEpisode(line, number, other)
+                        ?: if (isTvBox && line.episodes.none { it.number != null }) line.episodes.getOrNull(number - 1) else null
                     line === primary -> wanted
                     other.numeric -> if (isTvBox) other.byNumber[number] else null
                     wanted == null -> null
@@ -2163,6 +2249,8 @@ class PlaybackService(
             vodPlayFrom = m["vod_play_from"] as? String,
             vodPlayUrl = m["vod_play_url"] as? String,
             vodArea = m["vod_area"] as? String,
+            vodDoubanId = m["vod_douban_id"]?.toString(),
+            tags = listOfNotNull(Json.text(m["vod_class"]), Json.text(m["vod_tag"])).joinToString(","),
         )
     }
 
@@ -2386,6 +2474,8 @@ class PlaybackService(
             vodPlayFrom = vod.playFrom.ifBlank { null },
             vodPlayUrl = vod.playUrl.ifBlank { null },
             vodArea = vod.area.ifBlank { null },
+            vodDoubanId = vod.doubanId.ifBlank { null },
+            tags = vod.vodClass + "," + vod.tag,
         )
 
         suspend fun querySite(site: TvBoxSite, priority: Int): List<Candidate> {
@@ -2465,6 +2555,9 @@ class PlaybackService(
                             year = detailed.year.ifBlank { vod.year },
                             typeName = detailed.typeName.ifBlank { vod.typeName },
                             area = detailed.area.ifBlank { vod.area },
+                            doubanId = detailed.doubanId.ifBlank { vod.doubanId },
+                            vodClass = detailed.vodClass.ifBlank { vod.vodClass },
+                            tag = detailed.tag.ifBlank { vod.tag },
                         )
                         val raw = toRawVod(fullVod)
                         val match = PlaybackMatchers.matchTvBoxTitleLoose(item, raw, hints) ?: continue

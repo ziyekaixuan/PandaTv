@@ -1,6 +1,6 @@
 import { parseColorInt } from '../codec'
 import { danmuGetJson, danmuPostJson, runPool } from '../http'
-import { extractEpisodeNumberFromTitle } from '../matcher'
+import { extractEpisodeNumberFromTitle, varietyEpisodeTitle } from '../matcher'
 import type { DanmuRange } from '../segments'
 import {
   MAX_SEGMENTS_PER_EPISODE,
@@ -289,7 +289,8 @@ export async function getTencentEpisodes(candidate: DanmuCandidate, signal?: Abo
     }
 
     return collected.map((ep, idx) => {
-      const title = buildEpisodeTitle(ep, idx + 1)
+      const label = candidate.type?.includes('综艺') && varietyEpisodeTitle(ep.playTitle, ep.title, ep.unionTitle, ep.subtitle)
+      const title = label || buildEpisodeTitle(ep, idx + 1)
       return {
         number: extractEpisodeNumberFromTitle(title) ?? idx + 1,
         title,

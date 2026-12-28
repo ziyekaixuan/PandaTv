@@ -24,7 +24,10 @@ test('CI and release classification rebuild consumers of shared files', () => {
   assert.deepEqual(changedTargets(['LICENSE']), all);
   assert.deepEqual(changedTargets(['resources/third-party-sources.txt']), all);
   assert.deepEqual(changedTargets(['resources/drpy/official-routes.json']), all);
-  assert.deepEqual(changedTargets(['e2e/mobile.production.spec.ts']), { ...all, tv: false });
+  for (const path of ['e2e/mobile.production.spec.ts', 'e2e/mobile-fixture.ts', 'e2e/global-setup.ts',
+    'e2e/quality-performance.ts', 'e2e/quality-reporter.ts']) {
+    assert.deepEqual(changedTargets([path]), { ...all, tv: false }, path);
+  }
   assert.deepEqual(changedTargets(['android/app/build.gradle.kts']), { ...none, android: true });
   for (const source of JSON.parse(readFileSync('android/tvbox-runtime-sources.json', 'utf8'))) {
     const path = `tv/app/src/main/java/${source}`;

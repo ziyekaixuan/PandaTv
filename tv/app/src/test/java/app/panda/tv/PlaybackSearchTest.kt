@@ -1,5 +1,8 @@
 package app.panda.tv
 
+import app.panda.tv.data.DoubanDataSource
+import app.panda.tv.data.HttpReply
+import app.panda.tv.data.MetadataFetcher
 import app.panda.tv.model.Copy
 import app.panda.tv.model.Json
 import app.panda.tv.model.MediaItem
@@ -16,6 +19,7 @@ import app.panda.tv.tvbox.CloudDriveProvider
 import app.panda.tv.tvbox.CustomRouteResolver
 import app.panda.tv.tvbox.TvBoxConfig
 import app.panda.tv.tvbox.TvBoxSite
+import app.panda.tv.tvbox.TvBoxSpiderRuntime
 import app.panda.tv.tvbox.TvBoxVod
 import app.panda.tv.tvbox.TvBoxPlayResult
 import kotlinx.coroutines.delay
@@ -47,6 +51,154 @@ class PlaybackSearchTest {
     private fun service(fetch: CatalogueFetcher) = PlaybackService(
         { rules }, WarmMediaCache(), fetch, searchGraceMs = 40L, requeryDelayMs = 10L,
     )
+
+    @Test fun `search recovers a confirmed series before namesakes and keeps the listing usable`() = runBlocking {
+        val title = "入戏"
+        val firstHost = URI(rules.sources.first().api).host
+        val playback = service(CatalogueFetcher { url, _ ->
+            val first = URI(url).host == firstHost
+            val row = mapOf("vod_id" to "ok", "vod_name" to if (first) title else title + "2026",
+                "vod_year" to "2026", "type_name" to if (first) "泰国剧" else "台湾剧",
+                "vod_actor" to "甲甲,乙乙", "vod_class" to "剧情,同性", "vod_douban_id" to if (first) 37659239 else 0)
+            Json.stringify(mapOf("list" to listOf(row)))
+        })
+        for (blocked in listOf(false, true)) {
+            val data = DoubanDataSource(fetcher = MetadataFetcher { url, _ ->
+                when {
+                    blocked -> HttpReply(403, "{}")
+                    URI(url).path.endsWith("/search/movie") -> HttpReply(200, """{"items":[
+                        {"id":"31","title":"入戏","type":"tv","year":"2025"},
+                        {"id":"32","title":"入戏","type":"tv","year":"2023"}]}""")
+                    URI(url).path == "/j/subject_suggest" -> HttpReply(200, "[]")
+                    else -> HttpReply(404, "{}")
+                }
+            })
+            val result = data.searchResults(title, findCredits = playback::findCredits)
+            val item = result.items.first()
+            assertEquals(blocked, result.incomplete)
+            assertEquals(if (blocked) 1 else 3, result.items.size)
+            assertEquals("db-37659239", item.id)
+            assertEquals(MediaType.TV, item.type)
+            assertEquals(listOf("剧情", "同性"), item.genres)
+            assertEquals(2026, data.detail(item.id).year)
+            assertEquals(item.id, data.searchResults(title, findCredits = playback::findCredits).items.first().id)
+        }
+    }
+
+    @Test fun `independent listings with no id share a local key and cannot override filtered cards`() = runBlocking {
+        val title = "请记住我的名字"
+        val playback = service(CatalogueFetcher { url, _ ->
+            val first = URI(url).host == URI(rules.sources.first().api).host
+            val name = if (first) title else title + "泰语"
+            val actor = if (first) "甲甲" else "乙乙"
+            val genre = if (first) "剧情" else "喜剧"
+            """{"list":[{"vod_id":"ok","vod_name":"$name","vod_douban_id":0,"vod_year":"2026","type_name":"泰国剧","vod_actor":"$actor","vod_class":"$genre"}]}"""
+        })
+        for (filtered in listOf(false, true)) {
+            val data = DoubanDataSource(fetcher = MetadataFetcher { url, _ ->
+                when {
+                    URI(url).path.endsWith("/search/movie") -> HttpReply(200, if (filtered)
+                        """{"items":[{"id":"42","title":"$title","type":"tv","genres":["情色"]}]}""" else """{"items":[]}""")
+                    URI(url).path == "/j/subject_suggest" -> HttpReply(200, "[]")
+                    else -> error("Unexpected lookup for local listing")
+                }
+            })
+            val result = data.searchResults(title, findCredits = playback::findCredits)
+            if (filtered) assertTrue(result.items.isEmpty()) else {
+                val id = result.items.single().id
+                assertEquals("vod-724d9b13196ca8cb43406f82", id)
+                assertEquals(title, data.detail(id).title)
+                assertEquals(listOf("甲甲"), result.items.single().cast?.map { it.name })
+                assertEquals(listOf("剧情", "喜剧"), result.items.single().genres)
+                assertTrue(data.related(id).isEmpty())
+            }
+        }
+    }
+
+    @Test fun `search never confirms a conflicting id or an excluded second listing`() = runBlocking {
+        for (change in listOf("vod_class" to "情色", "type_name" to "伦理片", "vod_tag" to "成人",
+            "vod_douban_id" to "11", "vod_year" to "2025", "type_name" to "预告片")) {
+            val playback = service(CatalogueFetcher { url, _ ->
+                val row = mutableMapOf("vod_id" to "ok", "vod_name" to "在途", "vod_year" to "2026",
+                    "type_name" to "泰国剧", "vod_actor" to "甲甲", "vod_douban_id" to "10")
+                if (URI(url).host == URI(rules.sources.last().api).host) row[change.first] = change.second
+                Json.stringify(mapOf("list" to listOf(row)))
+            })
+            val credits = playback.findCredits("在途")
+            assertTrue(credits.isNotEmpty())
+            assertTrue(credits.none { it.series != null })
+        }
+    }
+
+    @Test fun `missing series use bounded backup catalogues without overriding content or identity conflicts`() = runBlocking {
+        val sources = (1..6).map { rules.sources.first().copy(key = "source$it", api = "https://s$it.example.org/vod") }
+        for (mode in listOf("complete", "empty", "restricted", "conflict")) {
+            val requests = AtomicInteger()
+            val playback = PlaybackService({ rules.copy(sources = sources) }, WarmMediaCache(), CatalogueFetcher { url, _ ->
+                requests.incrementAndGet()
+                val host = URI(url).host
+                val row = mutableMapOf("vod_id" to "ok", "vod_name" to "在途", "vod_year" to "2026",
+                    "type_name" to "泰国剧", "vod_actor" to "甲甲", "vod_class" to "剧情,同性", "vod_douban_id" to "42")
+                if (host == "s1.example.org") {
+                    if (mode == "restricted") row["vod_tag"] = "成人"
+                    if (mode == "conflict") row["vod_douban_id"] = "99"
+                }
+                val empty = mode == "empty" && host in listOf("s1.example.org", "s2.example.org")
+                Json.stringify(mapOf("list" to if (empty) emptyList() else listOf(row)))
+            })
+            val credits = playback.findCredits("在途")
+            assertEquals(mode in listOf("complete", "empty"), credits.any { it.series != null })
+            assertEquals(if (mode == "complete") 2 else 5, requests.get())
+        }
+    }
+
+    @Test fun `confirmation can use later hosts after failures and a conflicting year`() = runBlocking {
+        val sources = (1..10).map { rules.sources.first().copy(key = "source$it", api = "https://s$it.example.org/vod") }
+        for (id in listOf(42, 0)) {
+            val requests = AtomicInteger()
+            val playback = PlaybackService({ rules.copy(sources = sources) }, WarmMediaCache(), CatalogueFetcher { url, _ ->
+                requests.incrementAndGet()
+                val host = URI(url).host.substringBefore('.')
+                if (host == "s1" || host == "s2") error("offline")
+                val row = mapOf("vod_id" to "ok", "vod_name" to "在途", "vod_year" to if (host == "s3") "2028" else "2026",
+                    "type_name" to "泰国剧", "vod_actor" to "甲甲", "vod_class" to "剧情,同性", "vod_douban_id" to id)
+                Json.stringify(mapOf("list" to if (host in listOf("s3", "s7", "s9")) listOf(row) else emptyList()))
+            })
+            assertEquals(listOf(2026, 2026), playback.findCredits("在途").mapNotNull { it.series?.year })
+            assertEquals(9, requests.get())
+        }
+    }
+
+    @Test fun `confirmed years use distinct host votes and an available subject can resolve a disagreement`() = runBlocking {
+        val hosts = listOf("minor", "minor", "other", "minor", "alpha", "beta", "gamma")
+        for (order in listOf(hosts, hosts.reversed())) {
+            val sources = (listOf("down1", "down2") + order).mapIndexed { i, host ->
+                rules.sources.first().copy(key = "source$i", api = "https://$host.example.org/$i")
+            }
+            val playback = PlaybackService({ rules.copy(sources = sources) }, WarmMediaCache(), CatalogueFetcher { url, _ ->
+                val host = URI(url).host.substringBefore('.')
+                if (host.startsWith("down")) error("offline")
+                val row = mapOf("vod_id" to 1, "vod_name" to "在途", "vod_douban_id" to 42, "type_name" to "国产剧")
+                val minority = row + mapOf("vod_year" to 2024, "vod_actor" to "甲甲,乙乙,丙丙")
+                val majority = row + mapOf("vod_year" to 2026, "vod_actor" to "丁丁")
+                val listing = if (host == "minor" || host == "other") listOf(minority, minority) else listOf(majority)
+                Json.stringify(mapOf("list" to listing))
+            })
+            for (detail in listOf(false, true)) {
+                val data = DoubanDataSource(fetcher = MetadataFetcher { url, _ ->
+                    when {
+                        URI(url).path.endsWith("/search/movie") -> HttpReply(200, """{"items":[]}""")
+                        URI(url).path == "/j/subject_suggest" -> HttpReply(200, "[]")
+                        detail -> HttpReply(200, """{"id":"42","type":"tv","title":"在途","year":"2024"}""")
+                        else -> HttpReply(403, "{}")
+                    }
+                })
+                val item = data.searchResults("在途", findCredits = playback::findCredits).items.single()
+                assertEquals(if (detail) 2024 else 2026, item.year)
+                if (!detail) assertEquals(listOf("丁丁"), item.cast?.map { it.name })
+            }
+        }
+    }
 
     @Test fun `catalogue credits respect enabled sources and record exclusions`() = runBlocking {
         val first = rules.sources.first().copy(enabled = false)
@@ -179,6 +331,23 @@ class PlaybackSearchTest {
         assertEquals(listOf("蜡笔小新", "我们的恐龙日记"), requests)
     }
 
+    @Test fun `an imported catalogue carries the subject ID into year matching`() = runBlocking {
+        val series = item.copy(id = "db-42")
+        val site = TvBoxSite("station", "Station", 3, "csp_Station")
+        val routes = object : CustomRouteResolver {
+            override fun hasActiveRoute() = true
+            override fun usesBuiltInRoutes() = false
+            override suspend fun loadActiveConfig() = TvBoxConfig(sourceUrl = "https://config.example.org/tv", sites = listOf(site))
+            override fun search(site: TvBoxSite, keyword: String, quick: Boolean) = TvBoxSpiderRuntime.parseVodListPayload(
+                """{"list":[{"vod_id":"1","vod_name":"$keyword","vod_year":2025,"vod_douban_id":42,"type_name":"电视剧"}]}""", site.key)
+            override fun detail(site: TvBoxSite, vodId: String) = TvBoxVod(vodId, series.title, siteKey = site.key,
+                playFrom = "播放", playUrl = "第1集\$opaque")
+            override fun play(site: TvBoxSite, flag: String, id: String) = error("Only catalogue lookup is needed")
+        }
+        val playback = PlaybackService({ rules }, WarmMediaCache(), customRoutes = routes)
+        assertEquals("tvbox:station", playback.sources(series, 1).list.single().key)
+    }
+
     @Test fun `a station exposes both flags and plays the selected flag for the correct episode`() = runBlocking {
         val site = TvBoxSite("station", "Station", 3, "csp_Station")
         val played = ArrayList<Pair<String, String>>()
@@ -293,6 +462,17 @@ class PlaybackSearchTest {
         val catalogue = withTimeout(2_000L) { playback.availability(item) }
         assertEquals(30, catalogue.episodes)
         assertEquals(null, catalogue.episodeTitles)
+    }
+
+    @Test
+    fun `mixed variety catalogue retains split issues for danmu in the numbered grid`() = runBlocking {
+        val labels = listOf("第1期", "第2期上", "第2期下", "第3期")
+        val episodes = labels.mapIndexed { index, label -> "$label\$https://cdn.example.com/$index.m3u8" }.joinToString("#")
+        val playback = service { _, _ -> found("1", episodes).replace("电视剧", "综艺") }
+        val show = item.copy(type = MediaType.VARIETY)
+        val prepared = playback.availability(show).applyTo(show)
+        assertEquals(null, prepared.episodeTitles)
+        assertEquals(labels, prepared.danmuTitles)
     }
 
     @Test

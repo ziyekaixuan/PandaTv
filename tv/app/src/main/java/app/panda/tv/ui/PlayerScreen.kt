@@ -44,6 +44,7 @@ import app.panda.tv.model.StateAction
 import app.panda.tv.playback.PandaMediaDataSource
 import app.panda.tv.playback.PublicMediaScope
 import app.panda.tv.playback.ChapterHistory
+import app.panda.tv.playback.PlaybackMatchers
 import app.panda.tv.playback.ChapterMarks
 import app.panda.tv.playback.BufferRules
 import app.panda.tv.playback.BufferSample
@@ -301,6 +302,9 @@ class PlayerScreen(
     private var consumedConfirmKey: Int? = null
     private var destroyed = false
     private var lastSavedAt = 0L
+    private var progressAt = 0L
+    private var progressEpisode: Int? = null
+    private var progressPosition = -1L
     private var userSeeking = false
     private var pendingRemoteSeekMs: Long? = null
     private var speedMeasureJob: Job? = null
@@ -842,7 +846,10 @@ class PlayerScreen(
                 if (isPlaying && requestedSpeed > 1.0) measureSpeedPlayback()
                 else if (!isPlaying) resetSpeedWindow()
                 syncButtons()
-                if (!isPlaying && startedPlayback && !userSeeking && !player.playWhenReady) saveHistory()
+                if (!isPlaying && startedPlayback && !userSeeking && !player.playWhenReady) {
+                    observeProgress(player.currentPosition)
+                    saveHistory()
+                }
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -1028,6 +1035,7 @@ class PlayerScreen(
                                 playingEpisode = episode
                                 mediaItem = refreshed
                                 updateHeader(refreshed)
+                                loadDanmu()
                             }
                         }
                         syncButtons()
@@ -1386,7 +1394,8 @@ class PlayerScreen(
                             }
                         }
                     }
-                    if (monitoring && p.isPlaying && System.currentTimeMillis() - lastSavedAt >= Constants.HISTORY_SAVE_SECONDS * 1000L) {
+                    if (monitoring && p.isPlaying) observeProgress(posMs)
+                    if (monitoring && p.isPlaying && nowMs - lastSavedAt >= Constants.HISTORY_SAVE_SECONDS * 1000L) {
                         saveHistory()
                     }
                     val source = playbackData ?: continue
@@ -1541,6 +1550,7 @@ class PlayerScreen(
             !observedOpening && nav.app.userStore.get().settings.skipIntro) {
             openingSeek.seek(player.currentPosition / 1000.0, target / 1000.0)
         }
+        observeProgress(target)
         player.seekTo(target)
     }
 
@@ -1642,16 +1652,26 @@ class PlayerScreen(
         loadAndStart(retry = false, fromSource = null)
     }
 
+    private fun observeProgress(position: Long) {
+        val current = playingEpisode ?: return
+        if (current == progressEpisode && position == progressPosition) return
+        progressEpisode = current
+        progressPosition = position
+        progressAt = System.currentTimeMillis()
+    }
+
     private fun saveHistory() {
         val item = mediaItem ?: return
         val p = exoPlayer ?: return
         if (!startedPlayback || p.duration <= 0L) return
         val recordedEpisode = playingEpisode ?: return
+        if (p.isPlaying || p.playbackState == Player.STATE_ENDED) observeProgress(p.currentPosition)
+        if (progressEpisode != recordedEpisode) return
         val posSec = p.currentPosition.coerceAtLeast(0L) / 1000.0
         val durSec = p.duration / 1000.0
         val entry = Rules.historyRecord(item.id, recordedEpisode, posSec, durSec, Rules.nextEpisode(item, recordedEpisode), item.episodeKeys)
-            .copy(at = System.currentTimeMillis())
-        lastSavedAt = System.currentTimeMillis()
+            .copy(at = progressAt, catalogue = PlaybackMatchers.catalogueIdentity(item))
+        lastSavedAt = android.os.SystemClock.elapsedRealtime()
         nav.saveUser(StateAction.RecordHistory(entry))
     }
 
@@ -1894,11 +1914,7 @@ class PlayerScreen(
             }
         }
         sidePanel.visibility = View.VISIBLE
-        sidePanel.animate().cancel()
-        val motion = opening && TvMotion.enabled(ctx)
-        sidePanel.alpha = if (motion) 0.85f else 1f
-        sidePanel.translationX = if (motion) Theme.dp(ctx, 14).toFloat() else 0f
-        if (motion) sidePanel.animate().alpha(1f).translationX(0f).setDuration(135L).setInterpolator(Theme.decelerate).start()
+        Theme.revealPanel(sidePanel, 16, opening)
         refreshTimelineUi()
         sideGrid.selectedPosition = selected.coerceAtLeast(0)
         sideGrid.requestFocus()
@@ -1936,7 +1952,6 @@ class PlayerScreen(
         val controlsHaveFocus = topShade.hasFocus() || bottomShade.hasFocus() || upNextBox.hasFocus()
         val target = focusTarget ?: if (!wasVisible || !controlsHaveFocus) defaultControl() else null
         setOverlayVisible(true, focusTarget = target)
-        scheduleIdleHide()
     }
 
     private fun defaultControl() = lastControl?.takeIf { it.visibility == View.VISIBLE && it.isEnabled } ?: playPauseBtn

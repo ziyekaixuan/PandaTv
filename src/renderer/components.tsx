@@ -12,6 +12,7 @@ import { errorText, useNotify, useUser } from './state'
 import { episodePath, useBackHandler } from './router'
 import { extra } from '../copy.extra'
 import { isMobilePlatform } from './device'
+import { catalogueHint } from './player-model'
 
 export const dataAttr = (on: unknown) => on ? '' : undefined
 
@@ -94,18 +95,21 @@ export function PosterBox({ item, className, fallback = true }: { item: MediaIte
 }
 
 export const MediaCard = memo(function MediaCard({ item, wide = false }: { item: MediaItem; wide?: boolean }) {
+  const mobile = isMobilePlatform(window.panda?.app.platform)
   const status = statusText(item)
   const score = scoreText(item)
-  const sub = !item.tagline && isMobilePlatform(window.panda?.app.platform) ? item.genres.join(' ') : cardSub(item)
+  const sub = !item.tagline && mobile ? item.genres.join(' ') : cardSub(item)
+  const poster = wide ? wideImage(item) : item.poster
+  const fallback = <span className="card__fallback">{item.title}</span>
   return <div className={`card${wide ? ' card--wide' : ''}`} data-id={item.id}>
     <a className="card__link" href={`#/detail/${item.id}`}>
       <div className="card__media" data-status={dataAttr(status)}>
-        <MediaImage src={wide ? wideImage(item) : item.poster} className="card__img" fallback={<span className="card__fallback">{item.title}</span>} />
+        {poster ? <MediaImage src={poster} className="card__img" fallback={fallback} /> : fallback}
         {item.tag && <span className="tag">{item.tag}</span>}{status && <span className="card__status">{status}</span>}{score && <span className="card__score">{score}</span>}
       </div>
       <div className="card__title" title={item.title}>{item.title}</div>{sub && <div className="card__sub" title={sub}>{sub}</div>}
     </a>
-    <div className="card__over"><a className="card__play" href={`#/play/${item.id}`} aria-label={`${t.action.play} ${item.title}`} tabIndex={-1}><Icon name="play" /></a></div>
+    {!mobile && <div className="card__over"><a className="card__play" href={`#/play/${item.id}`} aria-label={`${t.action.play} ${item.title}`} tabIndex={-1}><Icon name="play" /></a></div>}
   </div>
 })
 
@@ -140,14 +144,18 @@ export function ContinueCard({ item, history }: { item: MediaItem; history: Hist
   </div>
 }
 
-export function FavoriteButton({ id, compact = false }: { id: string; compact?: boolean }) {
+export function FavoriteButton({ item, compact = false }: { item: MediaItem; compact?: boolean }) {
+  const { id } = item
   const { state, dispatch } = useUser()
   const notify = useNotify()
   const [pending, setPending] = useState(false)
   const on = state.favorites.includes(id)
   async function change() {
     setPending(true)
-    try { const next = await dispatch({ type: 'favorite', id }); notify(next.favorites.includes(id) ? t.toast.favorited : t.toast.unfavorited) }
+    try {
+      const next = await dispatch({ type: 'favorite', id, catalogue: catalogueHint(item) })
+      notify(next.favorites.includes(id) ? t.toast.favorited : t.toast.unfavorited)
+    }
     catch (error) { notify(errorText(error)) }
     finally { setPending(false) }
   }
@@ -204,19 +212,26 @@ export function Tabs({ items, value, onChange, variant = '' }: { items: readonly
   const el = useRef<HTMLDivElement>(null)
   const indicator = useRef<HTMLSpanElement>(null)
   useLayoutEffect(() => {
+    if (!indicator.current || !el.current) return
+    let disposed = false
     const sync = () => {
+      if (disposed) return
       const active = el.current?.querySelector<HTMLElement>('[data-active]')
       if (active && indicator.current) {
-        indicator.current.style.setProperty('--active-tab-left', `${active.offsetLeft}px`)
-        indicator.current.style.setProperty('--active-tab-width', `${active.offsetWidth}px`)
+        const left = active.offsetLeft
+        const width = active.offsetWidth
+        indicator.current.style.setProperty('--active-tab-left', `${left}px`)
+        indicator.current.style.setProperty('--active-tab-width', `${width}px`)
       }
     }
-    sync()
+    // ResizeObserver delivers initial geometry before paint on mobile. Reading
+    // offsets during a route commit would force a layout of the entire page.
+    if (!isMobilePlatform(window.panda?.app.platform)) sync()
     const observer = new ResizeObserver(sync)
-    if (el.current) observer.observe(el.current)
-    void document.fonts.ready.then(sync)
-    return () => observer.disconnect()
-  }, [value, items])
+    observer.observe(el.current)
+    if (document.fonts.status !== 'loaded') void document.fonts.ready.then(sync)
+    return () => { disposed = true; observer.disconnect() }
+  }, [value, items, variant])
   return <div ref={el} className={`tabs${variant ? ` tabs--${variant}` : ''}`} role="tablist" onKeyDown={event => {
     navigateTabs(event, items.findIndex(item => item.value === value), items.length, next => onChange(items[next].value))
   }}>

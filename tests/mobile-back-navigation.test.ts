@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as fc from 'fast-check'
 
 function installBrowserGlobals(initialHash = '#/') {
   let hash = initialHash
@@ -16,9 +17,16 @@ function installBrowserGlobals(initialHash = '#/') {
         hash = url
       }
     },
+    pushState(nextState: Record<string, unknown>, _title: string, url?: string) {
+      state = nextState
+      if (typeof url === 'string' && url.startsWith('#')) {
+        hash = url
+      }
+    },
     back: vi.fn(),
   }
   const locationMock = {
+    get href() { return 'https://panda.example.org/' + hash },
     get hash() {
       return hash
     },
@@ -36,7 +44,12 @@ function installBrowserGlobals(initialHash = '#/') {
   vi.stubGlobal('history', historyMock)
   vi.stubGlobal('location', locationMock)
   vi.stubGlobal('addEventListener', addEventListenerMock)
-  return { historyMock, locationMock, setHash: (next: string) => { hash = next } }
+  const restoreSource = () => {
+    hash = initialHash
+    state = { pandaIndex: 0 }
+    listeners.get('popstate')?.forEach(fn => fn())
+  }
+  return { historyMock, locationMock, restoreSource, setHash: (next: string) => { hash = next } }
 }
 
 describe('mobile back navigation handler', () => {
@@ -95,6 +108,33 @@ describe('mobile back navigation handler', () => {
     expect(mainActivity).toContain('unregisterOnBackInvokedCallback')
     expect(mainActivity).toMatch(/override fun onBackPressed\(\)\s*\{\s*handleBackNavigation\(\)\s*\}/)
     expect(mainActivity).toContain('再按一次返回退出')
+  })
+
+  it('search returns to the right layer after arbitrary queries, dismissals and repeats', async () => {
+    const source = '#/channel/movie'
+    const { historyMock, restoreSource } = installBrowserGlobals(source)
+    const router = await import('../src/renderer/router')
+    historyMock.back.mockImplementation(restoreSource)
+    const actions = fc.array(fc.constantFrom('功夫', ' 喜剧 ', 'A&B', ' ', 'back', 'dismiss'), { maxLength: 30 })
+    fc.assert(fc.property(fc.boolean(), actions, (phone, steps) => {
+      restoreSource()
+      let expected = source
+      for (const action of [...steps, '功夫', 'back', 'back']) {
+        if (action === 'dismiss') {
+          const off = router.registerBackHandler(() => true)
+          try { expect(router.handleBack({ searchLanding: phone })).toBe('handled') } finally { off() }
+        } else if (action === 'back') {
+          if (expected === source) continue
+          router.handleBack({ searchLanding: phone })
+          expected = phone && expected !== '#/search' ? '#/search' : source
+        } else {
+          router.submitSearch(action)
+          if (action.trim()) expected = '#/search?q=' + encodeURIComponent(action.trim())
+        }
+        expect(location.hash).toBe(expected)
+        expect(history.state.pandaIndex).toBe(expected === source ? 0 : 1)
+      }
+    }))
   })
 
   it('keeps the phone search landing layer between results and the previous page', async () => {

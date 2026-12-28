@@ -1,14 +1,14 @@
-import type { Page } from '../../contract/types'
+import type { CatalogueIdentity, Page } from '../../contract/types'
 import type { ActorMatch, PersonInfo } from '../../shared/api'
-import { normalizedTitle } from '../../shared/playback-rules'
+import { normalizedTitle, type CatalogueCredit } from '../../shared/playback-rules'
 import { deadline } from '../../shared/request-deadline'
-import { titleCharacters } from '../../shared/title-search'
+import { initialQuery, searchTopics, titleCharacters } from '../../shared/title-search'
+import { parseSubject } from './catalog'
 import { PAGE_SIZE } from './channel'
 import { DataError } from './errors'
-import { list, normalize, portraitUrl, positive, requiredArray, row, text, type Normalized, type Row } from './normalize'
+import { isCatalogueId, list, normalize, portraitUrl, positive, requiredArray, row, text, type Normalized, type Row } from './normalize'
 import { uniqueTitles, type SearchRows } from './search'
 
-export type CatalogueCredit = { id: string; name: string }
 export type FindCredits = (query: string, signal: AbortSignal) => Promise<CatalogueCredit[]>
 export type ReadFilmography = <T>(url: string, signal: AbortSignal | undefined, validate: (raw: unknown) => T) => Promise<T>
 
@@ -150,9 +150,63 @@ export async function personWorkPage(id: string, cursor: string | undefined, lis
   return { items: values.slice(start, next), next: next < values.length ? 'f' + next : null }
 }
 
-/** Only public metadata may supply a result. A catalogue credit is a lookup hint, never a card. */
-export async function filmographySearch(query: string, { values: primary, people, cards }: SearchRows, saved: Normalized[],
-  read: ReadFilmography, findCredits?: FindCredits, searchMore?: (name: string, signal: AbortSignal) => Promise<SearchRows>): Promise<{ values: Normalized[]; actors?: ActorMatch[]; warning?: unknown }> {
+// A refused HTTP request has a status. A rejected query or a filtered response never does.
+export function missingMetadata(error: unknown): boolean {
+  return error instanceof DataError && (error.status === 403 || error.status === 404)
+}
+
+// A temporary failure can leave an existing search hit in place. A rejected detail cannot.
+type SeriesCheck = { record?: Normalized; rejectedId?: string }
+
+async function checkSeries(id: string, credits: CatalogueCredit[], query: string, read: ReadFilmography | undefined, signal: AbortSignal): Promise<SeriesCheck> {
+  if (signal.aborted) return {}
+  const wanted = normalizedTitle(query)
+  const listings = credits.flatMap(credit => credit.id === id && credit.series && normalizedTitle(credit.series.title) === wanted
+    ? [credit.series] : [])
+  // A detail can confirm any corroborated year. For missing details, prefer the
+  // most independent hosts, then the earlier release. Keep source order within a year.
+  const series = listings.sort((a, b) => (b.hostCount ?? 0) - (a.hostCount ?? 0) || a.year - b.year)[0]
+  if (!series) return {}
+  const local = isCatalogueId(id)
+  const rawId = local ? id : id.slice(3)
+  const listing = (): SeriesCheck => {
+    const record = normalize({ id: rawId, type: 'tv', title: series.title, year: series.year,
+      genres: series.genres, actors: series.cast.map(name => ({ name })) }, 'tv', local)
+    if (record && !local) record.item.catalogueFallback = true
+    return record ? { record } : { rejectedId: id }
+  }
+  // Recovery may already have received a 403/404 from the TV detail endpoint.
+  if (local || !read) return listing()
+  try {
+    const { record } = await read(BASE + 'tv/' + rawId, signal, value => parseSubject(value, 'tv', rawId))
+    return record.kind === 'tv' && (!record.item.year || listings.some(entry => entry.year === record.item.year)) &&
+      normalizedTitle(record.item.title) === wanted ? { record } : { rejectedId: id }
+  } catch (error) {
+    if (signal.aborted) return {}
+    if (missingMetadata(error)) return listing()
+    return error instanceof DataError && error.code === 'NOT_FOUND' ? { rejectedId: id } : {}
+  }
+}
+
+/** A peer's title is only a query. Never synthesize a db- card from a sync packet. */
+export async function recoverSeries(id: string, hint: CatalogueIdentity | undefined, find: FindCredits | undefined,
+  read: ReadFilmography | undefined, signal?: AbortSignal) {
+  if (!hint?.catalogueFallback || !find || signal?.aborted) return
+  const budget = deadline(signal, 5000)
+  try {
+    const credits = await find(hint.title, budget.signal)
+    const { record } = await checkSeries(id, credits, hint.title, read, budget.signal)
+    if (!record || budget.signal.aborted) return
+    if (hint.hideFromRecommendations && record.item.type !== 'anime') {
+      return { ...record, item: { ...record.item, hideFromRecommendations: true } }
+    }
+    return record
+  } finally { budget.dispose() }
+}
+
+export async function filmographySearch(query: string, { values: primary, people, cards, warning }: SearchRows, saved: Normalized[],
+  read: ReadFilmography, findCredits?: FindCredits, searchMore?: (name: string, signal: AbortSignal) => Promise<SearchRows>,
+  preview?: (titles: Normalized[]) => Promise<void> | void): Promise<{ values: Normalized[]; actors?: ActorMatch[]; warning?: unknown; rejected?: Normalized[] }> {
   const wanted = key(query)
   if (wanted.length < 2) return { values: primary }
   const plain = key(normalizedTitle(query)) || wanted
@@ -160,9 +214,26 @@ export async function filmographySearch(query: string, { values: primary, people
     const title = key(entry.item.title)
     return title === wanted || title === plain
   }
-  const cached = saved.filter(entry => exact(entry) || entry.aliases?.some(alias => key(alias) === wanted) ||
-    entry.item.originalTitle && key(entry.item.originalTitle) === wanted)
+  // Keep the raw IDs, including cards rejected by the content filter, out of secondary results.
+  const seen = new Set((cards ?? []).map(card => 'db-' + row(row(card).target ?? card).id))
+  // A local key cannot be compared to a rejected card by ID. Match its title
+  // instead, including on subsequent searches that would reuse a saved listing.
+  const allowLocal = !primary.some(entry => exact(entry) && entry.kind === 'tv') && !(cards ?? []).some(card => {
+    const title = text(row(row(card).target ?? card).title)
+    return title && normalizedTitle(title) === normalizedTitle(query) && !normalize(card)
+  })
+  const cached = saved.filter(entry => !seen.has(entry.item.id) && (allowLocal || !isCatalogueId(entry.item.id)) && (exact(entry) ||
+    entry.aliases?.some(alias => key(alias) === wanted) || entry.item.originalTitle && key(entry.item.originalTitle) === wanted))
   const titles = uniqueTitles([...primary.filter(exact), ...cached, ...primary])
+  const matching = titles.filter(exact)
+  const currentYear = new Date().getFullYear()
+  const recheck = new Set(matching.filter(entry => entry.kind === 'tv' && (entry.item.year ?? 0) > currentYear &&
+    cached.includes(entry) && !isCatalogueId(entry.item.id)).map(entry => entry.item.id))
+  // Let the user open a known film while the independent catalogues check
+  // for a namesake series. Only accepted, already filtered rows are visible.
+  if (findCredits && !people?.length && matching.some(row => row.kind === 'movie')) {
+    await preview?.(titles.filter(entry => !recheck.has(entry.item.id)))
+  }
   const budget = deadline(undefined, 5000)
   const works = async (actor: PersonInfo, uniqueName?: boolean) => {
     const url = BASE + 'celebrity/' + actor.id + '/works?start=0&count=' + PAGE_SIZE
@@ -193,9 +264,30 @@ export async function filmographySearch(query: string, { values: primary, people
       const actors = groups.map(({ actor, rows }) => ({ ...actor, workIds: rows.map(value => value.item.id) }))
       return { actors, values: uniqueTitles([...groups.flatMap(group => group.rows), ...titles]), warning }
     }
-    if (titles.length || !findCredits || budget.signal.aborted) return { values: titles }
-    const discovery = deadline(budget.signal, 2200)
-    const credits = await findCredits(query, discovery.signal).catch(() => []).finally(discovery.dispose)
+    // Several unrelated series can share a short title. One unambiguous series is enough.
+    const complete = matching.length === 1 && matching[0].kind === 'tv' && !recheck.size
+    if (complete || !findCredits || budget.signal.aborted || searchTopics.has(query) || (titles.length && initialQuery(query)) ||
+        (warning && !missingMetadata(warning))) {
+      return { values: titles }
+    }
+    // Keep catalogue lookups inside the existing five-second budget.
+    const discovery = deadline(budget.signal, 3400)
+    for (const entry of titles) if (!recheck.has(entry.item.id)) seen.add(entry.item.id)
+    const found = await findCredits(query, discovery.signal).catch(() => []).finally(discovery.dispose)
+    // Previously saved hits still need to outrank unrelated series with the same name.
+    const confirmed = matching.filter(entry => entry.kind === 'tv' && !recheck.has(entry.item.id) && found.some(credit =>
+      credit.series && credit.id === entry.item.id && (!entry.item.year || entry.item.year === credit.series.year)))
+    if (confirmed.length) return { values: uniqueTitles([...confirmed, ...titles]) }
+    const credits = found.filter(credit => !seen.has(credit.id) && (allowLocal || !isCatalogueId(credit.id)))
+    const ids = [...new Set(credits.filter(credit => credit.series).map(credit => credit.id))].slice(0, 2)
+    if (ids.length) {
+      const checks = await Promise.all(ids.map(id => checkSeries(id, credits, query, read, budget.signal)))
+      const verified = checks.flatMap(check => check.record ?? [])
+      const rejectedIds = new Set(checks.flatMap(check => check.rejectedId ?? []))
+      const rejected = cached.filter(entry => rejectedIds.has(entry.item.id))
+      return { values: uniqueTitles([...verified, ...titles.filter(entry => !rejectedIds.has(entry.item.id))]), rejected }
+    }
+    if (titles.length || warning) return { values: titles }
     const names = [...new Set(credits.map(credit => credit.name))].slice(0, 2)
     const verified = await Promise.all(names.map(async name => {
       const persons = await lookup(name, read, budget.signal).catch(() => [])

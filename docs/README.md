@@ -8,6 +8,7 @@
 | --- | --- |
 | 编写 DRPY 规则、上传 JS 文件、用手机扫码管理电视线路 | [DRPY 线路指南](drpy-source-guide.md) |
 | 更新内置线路 | [DRPY 清单](../resources/drpy/official-routes.json) · [第三方片源清单](../resources/play-sources.json) |
+| 选择测试范围、配置设备、复现失败和清理产物 | [测试指南](testing.md) |
 | 排查起播慢、卡顿或换线失败 | [播放观测与校准](playback-calibration.md) |
 | 获取构建产物、配置签名或发布版本 | [CI 与发布](ci-release.md) |
 

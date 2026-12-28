@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ErrorInfo, type MouseEvent, type ReactNode } from 'react'
+import { Component, lazy, Suspense, useCallback, useEffect, useId, useInsertionEffect, useLayoutEffect, useRef, useState, type ErrorInfo, type MouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { MediaItem, MediaType } from '../contract/types'
 import { SCROLLED_PX, SEARCH_QUERY_MAX } from '../contract/constants'
@@ -12,6 +12,7 @@ import { back, go, handleBack, onRouteLeave, searchPath, searchTerm, submitSearc
 import { pageMemory, pageMemoryKey } from './page-memory'
 import { ChannelPage, DetailPage, HomePage, LibraryPage, mediaTypes, PersonPage, MobileWatchPage, RecoveryPage, SearchPage, SettingsPage } from './pages'
 import { isMobilePlatform, useDeviceLayout, type FormFactor } from './device'
+import { subscribeWindowState, useFullscreenLayout } from './fullscreen-layout'
 const Player = lazy(() => import('./Player'))
 
 function WindowControls({ state }: { state: WindowState }) {
@@ -193,19 +194,25 @@ function Topbar({ path, query, routeKey, scrolled, hidden, formFactor, onSearchO
   const nav = useRef<HTMLElement>(null)
   const indicator = useRef<HTMLSpanElement>(null)
   useLayoutEffect(() => {
+    const tabs = nav.current
+    if (!tabs) return
     const sync = () => {
-      const current = nav.current?.querySelector<HTMLElement>('[aria-current=page]')
+      const current = tabs.querySelector<HTMLElement>('[aria-current=page]')
       if (!current || !indicator.current) return
-      indicator.current.style.setProperty('--x', `${current.offsetLeft}px`)
-      indicator.current.style.setProperty('--w', `${current.offsetWidth}px`)
-      if (formFactor !== 'desktop' && nav.current && (current.offsetLeft < nav.current.scrollLeft ||
-          current.offsetLeft + current.offsetWidth > nav.current.scrollLeft + nav.current.clientWidth)) {
-        nav.current.scrollLeft = current.offsetLeft + (current.offsetWidth - nav.current.clientWidth) / 2
+      const { offsetLeft: left, offsetWidth: width } = current
+      const { scrollLeft, clientWidth } = tabs
+      if (formFactor !== 'desktop' && (left < scrollLeft || left + width > scrollLeft + clientWidth)) {
+        tabs.scrollLeft = left + (width - clientWidth) / 2
       }
+      indicator.current.style.setProperty('--x', `${left}px`)
+      indicator.current.style.setProperty('--w', `${width}px`)
     }
+    // The first observation runs after layout. Measuring here synchronously
+    // would lay out the loading grid before the cached feed has arrived.
     const observer = new ResizeObserver(sync)
-    if (nav.current) observer.observe(nav.current)
-    sync(); void document.fonts.ready.then(sync)
+    observer.observe(tabs)
+    if (formFactor === 'desktop') sync()
+    if (formFactor === 'desktop' || document.fonts.status === 'loading') void document.fonts.ready.then(sync)
     return () => observer.disconnect()
   }, [path, formFactor])
   const categories = showCategories &&
@@ -255,14 +262,14 @@ function TabletRail({ path }: { path: string }) {
   </nav>
 }
 
-function BottomNav({ path }: { path: string }) {
+function BottomNav({ path, hidden }: { path: string; hidden: boolean }) {
   const tabs: Array<{ href: string; label: string; icon: 'home' | 'tv' | 'user' | 'settings'; active: boolean }> = [
     { href: '#/', label: t.nav.home, icon: 'home', active: path === '/' },
     { href: '#/channel/tv', label: extra.navChannels, icon: 'tv', active: path.startsWith('/channel/') },
     { href: '#/me', label: t.nav.me, icon: 'user', active: path.startsWith('/me') },
     { href: '#/settings', label: t.nav.settings, icon: 'settings', active: path === '/settings' },
   ]
-  return <nav className="bottom-nav" aria-label={extra.bottomNav}>
+  return <nav className="bottom-nav" aria-label={extra.bottomNav} data-search-hidden={dataAttr(hidden)} inert={hidden}>
     {tabs.map(tab => <a className="bottom-nav__item" key={tab.href} href={tab.href} aria-current={tab.active ? 'page' : undefined}>
       <Icon name={tab.icon} />
       <span className="bottom-nav__label">{tab.label}</span>
@@ -272,6 +279,7 @@ function BottomNav({ path }: { path: string }) {
 
 function PageScroll({ children, pageKey, onScroll }: { children: ReactNode; pageKey: string; onScroll: (top: number) => void }) {
   const viewport = useRef<HTMLDivElement>(null)
+  const previousTop = useRef(0)
   const viewportId = useId()
   const content = useRef<HTMLDivElement>(null)
   const bar = useRef<HTMLDivElement>(null)
@@ -319,13 +327,17 @@ function PageScroll({ children, pageKey, onScroll }: { children: ReactNode; page
     const touched = () => { restored = true; focusRestored = true }
     const leave = onRouteLeave(() => {
       const focused = el.contains(document.activeElement) ? document.activeElement?.closest('a[href]') : null
-      if (restored) pageMemory.savePosition(pageKey, el.scrollTop, focused?.getAttribute('href') ?? undefined)
+      previousTop.current = el.scrollTop
+      if (restored) pageMemory.savePosition(pageKey, previousTop.current, focused?.getAttribute('href') ?? undefined)
     })
     const observer = new ResizeObserver(sync)
     observer.observe(el)
     if (content.current) observer.observe(content.current)
-    el.scrollTop = desired
-    sync()
+    // Most tab switches stay at the top. Even writing zero forces layout.
+    if (!mobile || previousTop.current || desired || href) {
+      el.scrollTop = desired
+      sync()
+    } else onScroll(0)
     el.addEventListener('scroll', observedScroll, { passive: true }); el.addEventListener('wheel', touched, { passive: true })
     el.addEventListener('pointerdown', touched, { passive: true }); el.addEventListener('keydown', touched)
     return () => { leave(); observer.disconnect(); el.removeEventListener('scroll', observedScroll); el.removeEventListener('wheel', touched); el.removeEventListener('pointerdown', touched); el.removeEventListener('keydown', touched); if (timer.current) clearTimeout(timer.current) }
@@ -364,7 +376,9 @@ function AppContent() {
   const lastScrollTop = useRef<number | null>(null)
   useEffect(() => {
     if (!window.panda) return
-    const unsubscribe = window.panda.window.subscribe(setWindowState)
+    // Locking the player doesn't change the surrounding page layout.
+    const unsubscribe = subscribeWindowState(next => setWindowState(previous =>
+      previous.fullscreen === next.fullscreen && previous.maximized === next.maximized ? previous : next))
     const notices = window.panda.app.subscribe(value => notify(value.message))
     const offline = () => notify(t.state.offline)
     addEventListener('offline', offline)
@@ -378,12 +392,20 @@ function AppContent() {
   const playing = route.path.match(/^\/play\/([^/]+)(?:\/(\d+))?$/)
   const detailing = route.path.match(/^\/detail\/([^/]+)$/)
   const mobileWatch = mobile && Boolean(playing || detailing)
+  // The root transform, player controls and gesture coordinates must switch together.
+  const rotatePlayerInPage = isPhone && window.panda.window.rotatePlayerInPage
+  const fullscreenView = useFullscreenLayout(windowState.fullscreen, mobileWatch && !rotatePlayerInPage ? undefined : windowState.fullscreen)
+  const appFullscreen = windowState.fullscreen && fullscreenView && !rotatePlayerInPage
   const searchQuery = route.path === '/search' ? searchTerm(route.query.get('q') ?? '') : ''
   const [phoneSearchOpen, setPhoneSearchOpen] = useState(false)
   const phoneSearchActive = isPhone && (phoneSearchOpen || route.path === '/search')
   const showTabs = mobile && isBrowseTab(route.path)
   const hidePhoneTopbar = isPhone && isPersonalTab(route.path)
-  const showBottomNav = isPhone && (showTabs || hidePhoneTopbar) && !phoneSearchOpen
+  // Keep the fixed dock mounted while the search sheet is open. Removing it
+  // changes --bottom-nav-h and forces every card in the page to reflow during
+  // the search transition. It remains inert and visually hidden underneath
+  // the fixed search sheet.
+  const showBottomNav = isPhone && (showTabs || hidePhoneTopbar)
   useEffect(() => {
     setTopbarHidden(false)
     lastScrollTop.current = null
@@ -417,24 +439,24 @@ function AppContent() {
       if (window.__pandaHandleBack === handler) delete window.__pandaHandleBack
     }
   }, [formFactor])
-  useLayoutEffect(() => {
+  // Apply the mobile CSS selectors before tabs and scroll restoration measure
+  // the destination page. Toggling the dock must not reset all mobile styles.
+  useInsertionEffect(() => {
+    if (!mobile) return
     const root = document.documentElement
-    if (!mobile) {
-      delete root.dataset.mobile
-      delete root.dataset.formFactor
-      delete root.dataset.bottomNav
-      return
-    }
     root.dataset.mobile = ''
     root.dataset.formFactor = formFactor
-    if (showBottomNav) root.dataset.bottomNav = ''
-    else delete root.dataset.bottomNav
     return () => {
       delete root.dataset.mobile
       delete root.dataset.formFactor
-      delete root.dataset.bottomNav
     }
-  }, [mobile, formFactor, showBottomNav])
+  }, [mobile, formFactor])
+  useInsertionEffect(() => {
+    if (!showBottomNav) return
+    const root = document.documentElement
+    root.dataset.bottomNav = ''
+    return () => { delete root.dataset.bottomNav }
+  }, [showBottomNav])
   useEffect(() => {
     if (platform !== 'android' || formFactor !== 'tablet') return
     // Edge-to-edge WebViews can keep the same viewport when the keyboard opens.
@@ -469,26 +491,28 @@ function AppContent() {
     const watchId = playing ? playing[1] : detailing![1]
     const watchEpisode = playing ? (Number(playing[2]) || 0) : 0
     const watchKey = playing ? (route.query.get('issue') ?? undefined) : undefined
-    page = <MobileWatchPage key={`${playing ? 'play' : 'detail'}:${watchId}`} id={watchId} initialEpisode={watchEpisode} initialKey={watchKey} startFullscreen={Boolean(playing)} />
+    page = <MobileWatchPage key={`${playing ? 'play' : 'detail'}:${watchId}`} id={watchId} initialEpisode={watchEpisode} initialKey={watchKey}
+      tablet={formFactor === 'tablet'} startFullscreen={Boolean(playing)} fullscreen={windowState.fullscreen} fullscreenView={fullscreenView} />
   }
   else if (playing) page = <Suspense fallback={<main className="player" aria-busy="true" data-waiting="">
     <header className="player__top"><IconButton name="arrow-left" className="icon-btn--lg" label={t.action.back} onClick={() => back('/detail/' + playing[1])} /></header>
     <div className="player__center"><span className="spinner" role="status" aria-label={extra.loading} /></div>
   </main>}><Player key={route.key} id={playing[1]} episode={Number(playing[2]) || 0} requestedKey={route.query.get('issue') ?? undefined} /></Suspense>
-  else if (route.path === '/') page = <HomePage />
-  else if (route.path.startsWith('/channel/') && mediaTypes.includes(route.path.slice(9) as MediaType)) page = <ChannelPage key={route.path} type={route.path.slice(9) as MediaType} params={route.query} />
+  else if (route.path === '/') page = <HomePage formFactor={formFactor} />
+  else if (route.path.startsWith('/channel/') && mediaTypes.includes(route.path.slice(9) as MediaType)) page = <ChannelPage key={route.path} type={route.path.slice(9) as MediaType} params={route.query.toString()} formFactor={formFactor} />
   else if (detailing) page = <DetailPage id={detailing[1]} key={route.path} />
   else if (/^\/person\/\d+$/.test(route.path)) page = <PersonPage id={route.path.slice(8)} key={route.path} />
-  else if (route.path === '/search') page = searchQuery ? <SearchPage key={searchQuery} query={searchQuery} /> : <SearchHome />
+  else if (route.path === '/search') page = searchQuery ? <SearchPage key={searchQuery} query={searchQuery} formFactor={formFactor} /> : <SearchHome />
   else if (['/me', '/me/favorites', '/me/history'].includes(route.path)) page = <LibraryPage historyTab={route.path === '/me/history'} />
   else if (route.path === '/settings') page = <SettingsPage tablet={formFactor === 'tablet'} />
   else page = <main className="page"><EmptyState text={extra.pageNotFound}><a className="btn" href="#/">{t.nav.home}</a></EmptyState></main>
   const fullStage = (Boolean(playing) || mobileWatch) && user.ready && !user.error
-  return <div className="app" data-platform={platform} data-mobile={dataAttr(mobile)} data-form-factor={formFactor} data-fullscreen={dataAttr(windowState.fullscreen)} data-topbar={hidePhoneTopbar ? 'none' : showTabs ? 'tabs' : undefined}>
+  return <div className="app" data-platform={platform} data-mobile={dataAttr(mobile)} data-form-factor={formFactor}
+    data-fullscreen={dataAttr(appFullscreen)} data-topbar={hidePhoneTopbar ? 'none' : showTabs ? 'tabs' : undefined}>
     {formFactor === 'tablet' && !mobileWatch && <TabletRail path={route.path} />}
     {!playing && !mobileWatch && !hidePhoneTopbar && <Topbar path={route.path} query={searchQuery} routeKey={route.key} scrolled={scrolled} hidden={showTabs && !phoneSearchActive && topbarHidden} formFactor={formFactor} onSearchOpenChange={setPhoneSearchOpen} />}
     {fullStage ? page : <PageScroll pageKey={scrollKey} onScroll={handlePageScroll}>{page}</PageScroll>}
-    {showBottomNav && <BottomNav path={route.path} />}
+    {showBottomNav && <BottomNav path={route.path} hidden={phoneSearchOpen} />}
     {!mobile && platform !== 'darwin' && <WindowControls state={windowState} />}
   </div>
 }

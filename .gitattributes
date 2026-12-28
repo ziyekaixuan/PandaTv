@@ -3,3 +3,4 @@ docs/evidence/manifest-*.m3u8 text eol=lf
 ios/ci/*.sh text eol=lf
 scripts/*.sh text eol=lf
 android/gradlew text eol=lf
+tv/gradlew text eol=lf

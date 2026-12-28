@@ -9,8 +9,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 
-/** A catalogue can supply lookup hints. Only normalized works matching both id and title are displayed. */
-data class CatalogueCredit(val id: String, val name: String)
+data class CatalogueSeries(val title: String, val year: Int, val genres: List<String>, val cast: List<String>, val hostCount: Int = 0)
+data class CatalogueCredit(val id: String, val name: String, val series: CatalogueSeries? = null)
 data class ActorMatch(val person: PersonInfo, val workIds: Set<String>)
 internal data class PersonProfile(val name: String, val photo: String?, val subject: String?)
 internal data class CollectionEntry(val work: Any?, val roles: List<*>)
@@ -18,6 +18,7 @@ internal data class Filmography(
     val works: List<Normalized>,
     val actors: List<ActorMatch> = emptyList(),
     val incomplete: Boolean = false,
+    val rejectedIds: Set<String> = emptySet(),
 )
 
 private val celebrityUrl = Regex("""^https://movie[.]douban[.]com/celebrity/([0-9]{1,16})/?(?:[?#]|$)""")
@@ -152,13 +153,56 @@ internal fun suggestedPeople(hints: List<*>, name: String): List<PersonInfo> {
     }.distinctBy { it.id }.take(2)
 }
 
+internal fun Throwable?.missingMetadata() = this is DataError && (status == 403 || status == 404)
+
+internal data class SeriesCheck(val record: Normalized? = null, val rejectedId: String? = null)
+
+internal suspend fun DoubanHttp.checkSeries(
+    id: String, credits: List<CatalogueCredit>, query: String, ttl: Long, missingTvDetail: Boolean = false,
+): SeriesCheck {
+    val wanted = PlaybackMatchers.normalizedTitle(query)
+    val listings = credits.filter { it.id == id }.mapNotNull { it.series }.filter { PlaybackMatchers.normalizedTitle(it.title) == wanted }
+    val series = listings.minWithOrNull(compareByDescending<CatalogueSeries> { it.hostCount }.thenBy { it.year }) ?: return SeriesCheck()
+    val local = Normalize.isCatalogueId(id)
+    val rawId = id.removePrefix("db-")
+    fun listing() = Normalize.normalize(mapOf(
+        "id" to rawId, "type" to "tv", "title" to series.title, "year" to series.year,
+        "genres" to series.genres, "actors" to series.cast.map { mapOf("name" to it) },
+    ), allowCatalogue = local)
+    fun fallback(): SeriesCheck {
+        val record = listing() ?: return SeriesCheck(rejectedId = id)
+        return SeriesCheck(if (local) record else record.copy(item = record.item.copy(catalogueFallback = true)))
+    }
+    if (local || missingTvDetail) return fallback()
+    return try {
+        val record = json("https://m.douban.com/rexxar/api/v2/tv/$rawId", ttl, { value ->
+            Normalize.normalize(value, "tv")?.takeIf { it.item.id == id }
+                ?: throw DataError(DataErrorCode.NOT_FOUND, "Douban subject not found")
+        })
+        if (record.kind == "tv" && (record.item.year == null || listings.any { it.year == record.item.year }) &&
+            PlaybackMatchers.normalizedTitle(record.item.title) == wanted) SeriesCheck(record)
+        else SeriesCheck(rejectedId = id)
+    } catch (e: DataError) {
+        // A filtered detail payload has no HTTP status and must stay filtered.
+        when {
+            e.missingMetadata() -> fallback()
+            e.code == DataErrorCode.NOT_FOUND -> SeriesCheck(rejectedId = id)
+            else -> SeriesCheck()
+        }
+    }
+}
+
 internal suspend fun DoubanHttp.filmography(
     query: String,
     ttl: Long,
-    hasTitles: Boolean,
+    titles: List<Normalized>,
     findCredits: (suspend (String) -> List<CatalogueCredit>)?,
     knownPeople: List<PersonInfo>?,
     cards: List<Any?> = emptyList(),
+    seenIds: Set<String> = emptySet(),
+    warning: Throwable? = null,
+    allowLocal: Boolean = false,
+    recheck: Set<String> = emptySet(),
     searchMore: (suspend (String) -> List<Any?>)? = null,
 ): Filmography? {
     data class ActorWorks(val rows: List<Normalized>, val incomplete: Boolean = false)
@@ -192,6 +236,12 @@ internal suspend fun DoubanHttp.filmography(
 
     val key = TitleSearchIndex.titleKey(query)
     if (key.length < 2) return null
+    val hasTitles = titles.isNotEmpty()
+    val plain = TitleSearchIndex.titleKey(PlaybackMatchers.normalizedTitle(query)).ifEmpty { key }
+    val exact = titles.filter {
+        val name = TitleSearchIndex.titleKey(it.item.title)
+        name == key || name == plain
+    }
     return withTimeoutOrNull(5000L) {
         val matches = knownPeople ?: withTimeoutOrNull(if (hasTitles) 1200L else 1800L) { people(query) }.orEmpty()
         if (matches.isNotEmpty()) {
@@ -204,9 +254,24 @@ internal suspend fun DoubanHttp.filmography(
                 actors = groups.map { (person, result) -> ActorMatch(person, result.rows.mapTo(HashSet()) { it.item.id }) },
                 incomplete = groups.size < matches.size || groups.any { it.second.incomplete },
             )
-        } else if (!hasTitles && findCredits != null) {
-            val plain = TitleSearchIndex.titleKey(PlaybackMatchers.normalizedTitle(query)).ifEmpty { key }
-            val credits = withTimeoutOrNull(2200L) { optional { findCredits(query) } }.orEmpty()
+        } else if (findCredits != null && (warning == null || warning.missingMetadata()) &&
+            (exact.singleOrNull()?.kind != "tv" || recheck.isNotEmpty()) &&
+            (!hasTitles || TitleSearchIndex.initialQuery(query) == null)) {
+            val seen = titles.mapTo(seenIds.toMutableSet()) { it.item.id } - recheck
+            val found = withTimeoutOrNull(3400L) { optional { findCredits(query) } }.orEmpty()
+            val confirmed = exact.filter { entry -> entry.kind == "tv" && entry.item.id !in recheck && found.any { credit ->
+                credit.series != null && credit.id == entry.item.id &&
+                    (entry.item.year == null || entry.item.year == credit.series.year)
+            } }
+            if (confirmed.isNotEmpty()) return@withTimeoutOrNull Filmography(confirmed)
+            val credits = found.filterNot { it.id in seen || (!allowLocal && Normalize.isCatalogueId(it.id)) }
+            val series = credits.filter { it.series != null }.groupBy { it.id }.entries.take(2)
+            if (series.isNotEmpty()) {
+                val checked = series.map { (id, group) -> async { checkSeries(id, group, query, ttl) } }.map { it.await() }
+                return@withTimeoutOrNull Filmography(checked.mapNotNull { it.record },
+                    rejectedIds = checked.mapNotNullTo(HashSet()) { it.rejectedId })
+            }
+            if (hasTitles || warning != null) return@withTimeoutOrNull null
             val verified = coroutineScope {
                 credits.groupBy { it.name }.entries.take(2).map { (name, hints) -> async {
                     for (person in people(name)) {

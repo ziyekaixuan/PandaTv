@@ -123,6 +123,25 @@ test('executes imported JS modules with synchronous TVBox HTTP, HTML parsing and
   expect(requests).toContainEqual({ url: 'https://vod.example.org/search', method: 'POST', body: '测试影片' })
 })
 
+test('loads the guest CryptoJS global once on the first Base64 call', async () => {
+  const script = `export default {
+    search(keyword) {
+      const before = Object.getOwnPropertyDescriptor(globalThis, 'CryptoJS');
+      if (typeof before.get !== 'function') throw Error('eager initialization');
+      const title = base64Decode(base64Encode(keyword));
+      const after = Object.getOwnPropertyDescriptor(globalThis, 'CryptoJS');
+      if (!after.value || after.value !== CryptoJS) throw Error('global not cached');
+      return { list: [{ vod_id: '1', vod_name: title }] };
+    }
+  }`
+  const read: RouteRead = async url => ({ text: script, url })
+  const [source] = parseRoute(JSON.stringify({ sites: [{ type: 3, api: './lazy.js' }] }), 'js', base).sources
+  const engine = new JsSpiders(read, asyncContext)
+  engines.push(engine)
+  const catalogue = await readCustomCatalogue(source!, read, { wd: '三体', pg: '1' }, undefined, engine)
+  expect(catalogue.list[0]!.vod_name).toBe('三体')
+})
+
 test('awaits class-based spider initialization and HTTP continuations with CryptoJS', async () => {
   const script = `import {Spider, req} from 'catvod';
     import CryptoJS from 'assets://js/vendor/crypto-js.js';

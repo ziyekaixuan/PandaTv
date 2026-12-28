@@ -216,6 +216,16 @@ class MainActivity : Activity(), Navigator {
         return stack.isNotEmpty()
     }
 
+    override fun onStart() {
+        super.onStart()
+        app.updateHistorySharing(true)
+    }
+
+    override fun onStop() {
+        app.updateHistorySharing(false)
+        super.onStop()
+    }
+
     override fun onPause() {
         dismissIntro()
         introSkipKey = null
@@ -452,8 +462,15 @@ class MainActivity : Activity(), Navigator {
         stack.lastOrNull()?.let(::syncChrome)
     }
 
-    private fun animateScreenIn(v: View, rise: Boolean) {
-        Theme.reveal(v, if (rise) Theme.dp(this, 4) else 0)
+    private fun revealScreen(screen: Screen, returning: Boolean = false) {
+        // Move the content under the fixed navigation bar without blending an
+        // entire screen or moving a live video surface.
+        val view = screen.view
+        view.animate().cancel()
+        view.translationY = 0f
+        if (screen is PlayerScreen || screen is LivePlayerScreen || screen is LiveScreen || !TvMotion.enabled(this)) return
+        view.translationY = Theme.dp(this, if (returning) -4 else 6).toFloat()
+        view.animate().translationY(0f).setDuration(175L).setInterpolator(Theme.settle).start()
     }
 
     private fun replaceRoot(key: String, create: () -> Screen) {
@@ -482,6 +499,7 @@ class MainActivity : Activity(), Navigator {
             stack.add(screen)
             contentFrame.addView(screen.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             syncChrome(screen)
+            if (hadPrior) revealScreen(screen)
             screen.onShown()
             resumeRootContent = cached != null || screen.hasContentFocusMemory()
             if (hadPrior) chromeView(screen.activeTab)?.requestFocus()
@@ -503,7 +521,7 @@ class MainActivity : Activity(), Navigator {
         contentFrame.removeAllViews()
         contentFrame.addView(screen.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         syncChrome(screen)
-        if (screen !is PlayerScreen) animateScreenIn(screen.view, rise = true)
+        revealScreen(screen)
         screen.onShown()
     }
 
@@ -680,11 +698,9 @@ class MainActivity : Activity(), Navigator {
             popped.onDestroy()
             contentFrame.removeAllViews()
             val prev = stack.last()
-            prev.view.animate().cancel()
-            prev.view.alpha = 1f
-            prev.view.translationY = 0f
             contentFrame.addView(prev.view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
             syncChrome(prev)
+            revealScreen(prev, returning = true)
             prev.onShown()
             focusRestoreQueued = prev.view.post {
                 try {
@@ -706,9 +722,7 @@ class MainActivity : Activity(), Navigator {
         toastHideRunnable?.let { handler.removeCallbacks(it) }
         toastView.text = text
         toastView.visibility = View.VISIBLE
-        toastView.animate().cancel()
-        toastView.alpha = 0f
-        toastView.animate().alpha(1f).setDuration(110L).setInterpolator(Theme.decelerate).start()
+        Theme.reveal(toastView, Theme.dp(this, 4))
         val r = Runnable { toastView.visibility = View.GONE }
         toastHideRunnable = r
         handler.postDelayed(r, 2400L)
@@ -731,6 +745,7 @@ class MainActivity : Activity(), Navigator {
         rootCache.clear()
         contentFrame.removeAllViews()
         val screen = RecoveryScreen(this, this) {
+            app.updateHistorySharing()
             if (app.userStore.get().settings.fontSize != fontSize) {
                 recreate()
                 return@RecoveryScreen
@@ -796,10 +811,12 @@ class MainActivity : Activity(), Navigator {
         modalOverlay = scrim
         mainCol.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
         rootLayout.addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        card.alpha = 0f
-        card.scaleX = 0.96f
-        card.scaleY = 0.96f
-        card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(120L).setInterpolator(Theme.decelerate).start()
+        if (TvMotion.enabled(this)) {
+            card.alpha = 0.78f
+            card.scaleX = 0.975f
+            card.scaleY = 0.975f
+            card.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(175L).setInterpolator(Theme.settle).start()
+        }
         cancelBtn.requestFocus()
     }
 

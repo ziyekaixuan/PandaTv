@@ -8,10 +8,18 @@ const all = /^(?:\.github\/workflows\/(?:build|ci|release)\.yml$|scripts\/(?:cha
 const playbackAssets = /^resources\/(?:drpy\/official-routes\.json|play-sources\.json|rule-calibration\.json|search-|LICENSE-pinyin-pro\.txt)/
 const notices = /^(?:LICENSE$|THIRD_PARTY_NOTICES\.md$|resources\/(?:licenses\/|(?:LICENSE-lucide\.txt|dependency-licenses\.json|third-party-sources\.txt)$))/
 const nodeBuild = /^(?:package(?:-lock)?\.json|\.npmrc|tsconfig\.json)$/
-const mobileWeb = /^src\/(?:mobile\/|renderer\/|shared\/|contract\/|main\/(?:data\/|danmu\/|playback\/|adult\.ts$)|copy[^/]*\.ts$)|^(?:vite\.mobile\.config\.ts|playwright(?:\.mobile)?\.config\.ts)$|^e2e\/mobile\./
+const mobileWeb = /^src\/(?:mobile\/|renderer\/|shared\/|contract\/|main\/(?:data\/|danmu\/|playback\/|adult\.ts$)|copy[^/]*\.ts$)|^(?:vite\.mobile\.config\.ts|playwright(?:\.mobile)?\.config\.ts)$/
+const mobileTests = /^e2e\/(?:mobile[.-]|(?:global-setup|quality-performance|quality-reporter)\.ts$)/
+const localSourceRules = 'scripts/local-source-rules.ts'
 const tvRules = /^src\/(?:contract\/|shared\/(?:rules\/|(?:custom-route-address|hash|hls|playback-rules|source-rules|title-search)\.ts$)|main\/(?:adult\.ts$|data\/(?:normalize|taxonomy|hot-search)\.ts$|playback\/|danmu\/)|mobile\/danmu-(?:http|codec)\.ts$)/
 const androidRuntime = new Set(JSON.parse(readFileSync(new URL('../android/tvbox-runtime-sources.json', import.meta.url), 'utf8'))
   .map(source => `tv/app/src/main/java/${source}`))
+
+export function isTvParityInput(path) {
+  return tvRules.test(path) || playbackAssets.test(path) || path === localSourceRules ||
+    /^(?:scripts\/export-tv-vectors\b|docs\/evidence\/manifest-|tv\/app\/src\/test\/resources\/(?:media-heads|golden-vectors)\.json$)/.test(path) ||
+    /^tv\/app\/src\/main\/assets\/(?:rule-calibration\.json|search-initials\.json|search-titles\.tsv|LICENSE-pinyin-pro\.txt)$/.test(path)
+}
 
 function withoutDesktopVersion(text, path) {
   const data = JSON.parse(text)
@@ -44,13 +52,12 @@ export function changedTargets(paths, { allowEmpty = false, readVersionFile } = 
   })
   const globalChange = (!allowEmpty && paths.length === 0) || inputs.some(path => all.test(path) || notices.test(path))
   const nodeChange = inputs.some(path => nodeBuild.test(path))
-  const mobile = globalChange || nodeChange || inputs.some(path => mobileWeb.test(path) || playbackAssets.test(path))
-  const localSourceRules = inputs.includes('scripts/local-source-rules.ts')
+  const mobile = globalChange || nodeChange || inputs.some(path => mobileWeb.test(path) || mobileTests.test(path) || playbackAssets.test(path))
   return {
-    desktop: globalChange || nodeChange || localSourceRules || versionsChanged.has('desktop') || inputs.some(path =>
+    desktop: globalChange || nodeChange || inputs.includes(localSourceRules) || versionsChanged.has('desktop') || inputs.some(path =>
       /^(?:src\/|resources\/|e2e\/|tests\/|(?:vite\.mobile|electron\.vite|playwright(?:\.mobile)?|vitest)\.config\.ts$|scripts\/(?:asar-check|check-rule-literals|generate-fixture-hls))/.test(path)),
-    tv: globalChange || nodeChange || localSourceRules || versionsChanged.has('tv') || inputs.some(path => tvRules.test(path) || playbackAssets.test(path) ||
-      /^(?:tv\/|src\/tvbox-runtime\/|src\/copy\.extra\.ts$|src\/shared\/(?:bundled-spiders|drpy-runtime|js-spiders|tvbox-js-assets|tvbox-dom|request-deadline)\.ts$|vite\.tvbox\.config\.ts$|scripts\/export-tv-vectors\b|docs\/evidence\/manifest-)/.test(path)),
+    tv: globalChange || nodeChange || versionsChanged.has('tv') || inputs.some(path => isTvParityInput(path) ||
+      /^(?:tv\/|src\/tvbox-runtime\/|src\/copy\.extra\.ts$|src\/shared\/(?:bundled-spiders|drpy-runtime|js-spiders|tvbox-js-assets|tvbox-dom|request-deadline)\.ts$|vite\.tvbox\.config\.ts$)/.test(path)),
     android: mobile || versionsChanged.has('android') || inputs.some(path =>
       path.startsWith('android/') || androidRuntime.has(path) || path === 'tv/app/src/main/assets/cacerts.pem'),
     ios: mobile || versionsChanged.has('ios') || inputs.some(path => path.startsWith('ios/') || path.startsWith('scripts/ios-') || path === 'scripts/install-xcodegen.sh'),

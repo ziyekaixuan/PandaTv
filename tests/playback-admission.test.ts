@@ -86,6 +86,44 @@ afterEach(async () => {
 })
 
 describe('source admission and selection ownership', () => {
+  it('keeps the actual variety issue for danmu when the episode grid mixes counters and parts', async () => {
+    const labels = ['第1期', '第2期上', '第2期下', '第3期']
+    transport.getText.mockImplementation(async (raw: string) => ({
+      url: new URL(raw), text: JSON.stringify({ list: [{
+        vod_id: 1, vod_name: serial.title, type_name: '综艺', vod_douban_id: 42, vod_year: 2023, vod_play_from: 'mp4',
+        vod_play_url: labels.map((label, i) => label + '$https://media.example.org/' + i + '.mp4').join('#'),
+      }], pagecount: 1 }),
+    }))
+    const client = await service(['a'])
+    const catalogue = await client.availability({ ...serial, type: 'variety' })
+    expect(catalogue.episodeTitles).toBeUndefined()
+    expect(catalogue.danmuTitles).toEqual(labels)
+  })
+
+  it('plays unique numbered episodes past a short reference line even with a special and a conflicting release year', async () => {
+    transport.getText.mockImplementation(async (raw: string) => {
+      const url = new URL(raw)
+      const source = url.hostname.split('.')[0]
+      const labels = source === 'a' ? ['第1集'] : ['第1集', '番外', '第2集', '第3集完结']
+      if (source === 'c') labels.push('EP02')
+      const row = {
+        vod_id: 1, vod_name: serial.title, type_name: '电视剧', vod_douban_id: 42,
+        vod_year: source === 'b' ? 2025 : 2023, vod_play_from: 'mp4',
+        vod_play_url: labels.map((label, i) => label + '$https://' + source + '.media.example.org/' + i + '.mp4').join('#'),
+      }
+      return { url, text: JSON.stringify({ list: [row], pagecount: 1 }) }
+    })
+    transport.openPublic.mockImplementation(async url => response(url))
+    const client = await service()
+    expect(await client.availability(serial)).toEqual({ episodes: 3 })
+    expect((await client.sources(serial, 1)).list.map(entry => entry.key)).toEqual(['a', 'b', 'c'])
+    expect((await client.sources(serial, 2)).list.map(entry => entry.key)).toEqual(['b'])
+    expect((await client.resolve(serial, 2)).sourceKey).toBe('b')
+    expect(String(transport.openPublic.mock.calls[0][0])).toBe('https://b.media.example.org/2.mp4')
+    expect((await client.sources(serial, 3)).list.map(entry => entry.key)).toEqual(['b', 'c'])
+    await expect(client.sources(serial, 4)).rejects.toThrow(extra.noEpisode)
+  })
+
   it('refreshes a confirmed empty catalogue for an immediate player retry', async () => {
     const client = await service(['a'])
     transport.getText.mockResolvedValue({ text: JSON.stringify({ list: [], pagecount: 1 }) })
@@ -633,6 +671,20 @@ describe('source admission and selection ownership', () => {
     expect(proxy.registerMedia(address.href, next.sources[0], { rules: next })).toBe(after)
     expect((await (await fetch(after)).text()).match(/#EXTINF:/g)).toHaveLength(9)
     expect((await (await fetch(before)).text()).match(/#EXTINF:/g)).toHaveLength(10)
+  })
+
+  it('uses the subject ID supplied by an imported JSON catalogue for a conflicting year', async () => {
+    const client = await service([], { routes: await customRoutes() })
+    transport.getText.mockImplementation(async (raw: string | URL) => {
+      const url = new URL(raw)
+      const record = { vod_name: serial.title, vod_year: 2025, vod_douban_id: 42, type_name: '电视剧', vod_play_from: 'mp4' }
+      const list = [{ vod_douban_id: 43 }, { vod_name: serial.title + '第二季' }, { vod_class: '情色' }, {}]
+        .map((change, i) => ({ ...record, ...change, vod_id: i + 1, vod_play_url: '第1集$https://media.example.org/' + i + '.mp4' }))
+      return { url, text: JSON.stringify({ list }) }
+    })
+    transport.openPublic.mockImplementation(async url => response(url))
+    await expect(client.resolve(serial, 1)).resolves.toMatchObject({ builtIn: false })
+    expect(transport.openPublic.mock.calls.map(([url]) => String(url))).toEqual(['https://media.example.org/3.mp4'])
   })
 
   it('preserves a default manifest error when enabled custom catalogues have no match', async () => {

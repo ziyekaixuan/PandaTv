@@ -25,7 +25,7 @@ data class LiveProgramme(val title: String, val start: Long, val end: Long, val 
 internal object LiveGuide {
     const val DAY = 86_400L
     private val zone = TimeZone.getTimeZone("Asia/Shanghai")
-    private val cctvIds = CctvChannels.playlist.channels.map { it.tvgId }
+    private val cctvIds = CctvChannels.guideIds
     private val stationPattern = Regex("^CCTV[- ]?(1[0-7]|[1-9])(?![0-9]|\\s*(?:[+＋]|plus|K))", RegexOption.IGNORE_CASE)
     private val columnPattern = Regex("https?://tv\\.cctv\\.com/lm/[\\w-]+/(?:index\\.shtml)?")
     private val topicPattern = Regex("""(?:topicID|columnID|column_id)\s*=\s*['"](TOPC\d+)['"]""", RegexOption.IGNORE_CASE)

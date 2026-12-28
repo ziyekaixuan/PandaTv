@@ -216,6 +216,7 @@ object LivePlaylistParser {
                             "headers" to line.headers,
                             "catchupSource" to line.catchupSource,
                             "catchupDays" to line.catchupDays,
+                            "forceHls" to line.forceHls,
                         )
                     },
                 )
@@ -245,6 +246,7 @@ object LivePlaylistParser {
                         headers = headers,
                         catchupSource = Json.text(line["catchupSource"]).orEmpty(),
                         catchupDays = (line["catchupDays"] as? Number)?.toInt()?.coerceIn(0, 7) ?: 7,
+                        forceHls = line["forceHls"] == true,
                     )
                 }
                 if (lines.isEmpty()) return@mapNotNull null

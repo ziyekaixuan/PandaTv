@@ -44,6 +44,16 @@ class PageMemory {
     else { value.pages = pages; value.rebuild = false }
     this.trim()
   }
+  // A detail or search may supply tags that were missing from an earlier channel response.
+  updateRecommendations(items: MediaItem[]) {
+    const hidden = new Set(items.filter(item => item.hideFromRecommendations).map(item => item.id))
+    if (!hidden.size) return
+    for (const [key, entry] of this.entries) {
+      if (!key.startsWith('/channel/') || !entry.pages) continue
+      entry.pages = entry.pages.map(page => page.items.some(item => hidden.has(item.id))
+        ? { ...page, items: page.items.filter(item => !hidden.has(item.id)) } : page)
+    }
+  }
   saveLibrary(key: string, library: LibraryMemory) {
     const value = this.entry(key)
     if (library.items.length + library.failures.length > 600) { value.library = undefined; value.top = 0; value.href = undefined; value.rebuild = true }

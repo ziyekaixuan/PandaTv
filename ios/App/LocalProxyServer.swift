@@ -82,6 +82,9 @@ final class LocalProxyServer {
   let storageRoot: URL
 
   var onNativeAction: ((NativeActionEvent) -> Void)?
+#if os(iOS)
+  private let historySync = LanHistory()
+#endif
 
   private var listener: NWListener?
   private let queue = DispatchQueue(label: "app.panda.ios.proxy", qos: .userInitiated, attributes: .concurrent)
@@ -148,6 +151,13 @@ final class LocalProxyServer {
     self.appVersion = appVersion
     self.sessionSecret = sessionSecret
     self.publicRoutes = publicRoutes
+#if os(iOS)
+    historySync.notifyWeb = { [weak self] id in
+      DispatchQueue.main.async {
+        self?.onNativeAction?(NativeActionEvent(name: "history-transfer", payload: ["id": id]))
+      }
+    }
+#endif
     try? FileManager.default.createDirectory(at: self.storageRoot, withIntermediateDirectories: true)
   }
 
@@ -212,6 +222,9 @@ final class LocalProxyServer {
   func stop() {
     listener?.cancel()
     listener = nil
+#if os(iOS)
+    historySync.stop()
+#endif
     port = 0
     publicTextSession?.invalidateAndCancel()
     publicMediaSession?.invalidateAndCancel()
@@ -334,6 +347,21 @@ final class LocalProxyServer {
       handleConfig(on: connection)
       return
     }
+#if os(iOS)
+    if req.path == "/__panda/history-sync" && req.method == "POST" {
+      guard isAuthorizedHeader(req) else {
+        sendResponse(connection, status: 401, headers: [:], body: Data())
+        return
+      }
+      let input = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+      historySync.request(input) { [weak self] result in
+        let data = (try? JSONSerialization.data(withJSONObject: result ?? [:])) ?? Data()
+        self?.sendResponse(connection, status: result == nil ? 503 : 200,
+          headers: ["Content-Type": "application/json", "Cache-Control": "no-store"], body: data)
+      }
+      return
+    }
+#endif
     if req.path == "/__panda/fetch" && req.method == "POST" {
       guard isAuthorizedHeader(req) else {
         sendResponse(connection, status: 401, headers: ["Content-Type": "text/plain"], body: Data("Unauthorized".utf8))

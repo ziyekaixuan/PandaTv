@@ -22,6 +22,7 @@ import app.panda.tv.model.MediaItem
 import app.panda.tv.model.MediaType
 import app.panda.tv.model.Rules
 import app.panda.tv.model.StateAction
+import app.panda.tv.playback.PlaybackMatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -398,7 +399,8 @@ class DetailScreen(ctx: Context, nav: Navigator, private val id: String, saved: 
         playBtn = pBtn
         val fBtn = Theme.pillButton(ctx, Copy.Action.FAVORITE, icon = TvIcon.HEART, padH = 18, padV = 10, sp = 14.5f).apply {
             setOnClickListener {
-                nav.saveUser(StateAction.ToggleFavorite(item.id)) { next ->
+                val catalogue = PlaybackMatchers.catalogueIdentity(item)
+                nav.saveUser(StateAction.ToggleFavorite(item.id, catalogue)) { next ->
                     val added = item.id in next.favorites
                     nav.toast(if (added) Copy.Toast.FAVORITED else Copy.Toast.UNFAVORITED)
                     if (!destroyed) refreshStateViews(detailItem ?: item)

@@ -60,6 +60,7 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
     }
 
     private lateinit var autoNextSwitch: SwitchView
+    private lateinit var historySwitch: SwitchView
     private lateinit var skipIntroSwitch: SwitchView
     private lateinit var homeDomesticSwitch: SwitchView
     private lateinit var qualityValueTv: TextView
@@ -170,6 +171,14 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
         })
 
         col.addView(sectionLabel(Copy.SettingsCopy.DATA))
+        historySwitch = SwitchView(ctx, s.lanHistory)
+        col.addView(rowShell(Copy.Me.SHARING, trailing = historySwitch) {
+            if (nav.app.userStore.get().settings.lanHistory) {
+                nav.saveUser(StateAction.UpdateSettings(lanHistory = false)) { syncValues() }
+            } else nav.confirm(Copy.Me.SYNC_DESCRIPTION, "开启") {
+                nav.saveUser(StateAction.UpdateSettings(lanHistory = true)) { syncValues() }
+            }
+        })
         col.addView(rowShell(Copy.SettingsCopy.CLEAR_HISTORY, trailing = Theme.label(ctx, Copy.Action.CLEAR, sp = 14f, color = Theme.CINNABAR_400, bold = true), danger = true) {
             nav.confirm(Copy.Me.CLEAR_HISTORY_TITLE, Copy.Action.CLEAR, destructive = true) {
                 nav.saveUser(StateAction.ClearHistory) { nav.toast(Copy.Toast.CLEARED) }
@@ -267,6 +276,7 @@ class SettingsScreen(ctx: Context, nav: Navigator) : Screen(ctx, nav) {
     private fun syncValues() {
         val s = nav.app.userStore.get().settings
         autoNextSwitch.setChecked(s.autoNext)
+        historySwitch.setChecked(s.lanHistory)
         skipIntroSwitch.setChecked(s.skipIntro)
         homeDomesticSwitch.setChecked(s.homeDomestic)
         qualityValueTv.text = s.quality.label

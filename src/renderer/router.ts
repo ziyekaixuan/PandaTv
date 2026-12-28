@@ -21,11 +21,17 @@ function parseRoute(hash: string) {
     query: new URLSearchParams(queryStart < 0 ? '' : route.slice(queryStart + 1)),
   }
 }
-function changed() {
-  if (location.hash !== observedHash) { leaving.forEach(listener => listener()); observedHash = location.hash }
-  if (typeof history.state?.pandaIndex !== 'number') {
+function changed(fromApp = false) {
+  const hashChanged = location.hash !== observedHash
+  if (hashChanged) {
+    leaving.forEach(listener => listener())
+    observedHash = location.hash
+    // Both History API navigation and browser traversal pass through here once.
+    globalThis.dispatchEvent?.(new Event('panda:routechange'))
+  }
+  if (typeof history.state?.pandaIndex !== 'number' || (!fromApp && hashChanged && history.state.pandaIndex === index)) {
     index += 1
-    history.replaceState({ ...history.state, pandaIndex: index }, '')
+    history.replaceState({ ...history.state, pandaIndex: index }, '', location.href)
   } else index = history.state.pandaIndex
   listeners.forEach(listener => listener())
 }
@@ -71,15 +77,34 @@ export function handleBack({ searchLanding = false }: BackOptions = {}): 'handle
   }
   return 'exit'
 }
-addEventListener('hashchange', changed)
-addEventListener('popstate', changed)
+addEventListener('hashchange', () => changed())
+addEventListener('popstate', () => changed())
 
 export function go(path: string, { replace = false }: { replace?: boolean } = {}) {
   const hash = `#${path.startsWith('/') ? path : `/${path}`}`
+  if (typeof history.state?.pandaIndex === 'number' && history.state.pandaIndex !== index) index = history.state.pandaIndex
   if (replace) {
     history.replaceState({ ...history.state, pandaIndex: index }, '', hash)
-    changed()
-  } else location.hash = hash
+    changed(true)
+  } else {
+    if (new URL(hash, location.href).hash === (location.hash || '#/')) return
+    index += 1
+    history.pushState({ ...history.state, pandaIndex: index }, '', hash)
+    changed(true)
+  }
+}
+
+// Hash links created by the renderer must carry an explicit history index.
+// WebKit keeps the current history.state when a plain hash link is activated,
+// which otherwise makes an in-app Back action fall through to the root page.
+if (typeof document !== 'undefined') {
+  document.addEventListener('click', event => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    const target = (event.target as Element | null)?.closest<HTMLAnchorElement>('a[href^="#/"]')
+    if (!target || target.target === '_blank' || target.hasAttribute('download')) return
+    event.preventDefault()
+    go(target.getAttribute('href')!.slice(1))
+  })
 }
 
 export function back(fallback = '/', { searchLanding = false }: BackOptions = {}) {

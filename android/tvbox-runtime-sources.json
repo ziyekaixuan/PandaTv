@@ -1,5 +1,7 @@
 [
   "app/panda/tv/model/Json.kt",
+  "app/panda/tv/net/HistoryChannel.kt",
+  "app/panda/tv/net/LanHistory.kt",
   "app/panda/tv/net/PublicNetwork.kt",
   "app/panda/tv/net/TlsCompat.kt",
   "app/panda/tv/storage/AtomicFile.kt",

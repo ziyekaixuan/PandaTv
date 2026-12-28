@@ -23,6 +23,7 @@ import {
   qualityRank,
   matchedLines,
   sameIssue,
+  uniqueNumberedEpisode,
   workTerms,
   type Episode,
   type Line,
@@ -66,6 +67,7 @@ interface Candidate {
 interface CatalogueResult {
   items: Candidate[]
   single: boolean
+  type: MediaItem['type']
   failed: boolean
   catalogueError?: Error
   totalEpisodes?: number
@@ -164,13 +166,6 @@ function startupProbeMs(sources: readonly PlaySource[]) {
 
 function numberedLine(line: Line) {
   return numbering(line).numeric
-}
-
-function uniqueNumberedEpisode(line: Line, number: number): Episode | undefined {
-  const info = numbering(line)
-  if (info.numeric) return info.byNumber.get(number)
-  const matches = line.episodes.filter(entry => entry.number === number && hasEpisodeNumber(entry, line.episodes.length))
-  return matches.length === 1 ? matches[0] : undefined
 }
 
 function matchesByNumber(line: Line | undefined, episode: number): boolean {
@@ -349,11 +344,11 @@ export class MobilePlaybackService {
     if (!pool.builtInEnabled) return []
     const rules = await consume(this.sourceRules.loadForSuggestions(), signal)
     checkRoutePool(pool)
-    const credits = await catalogueCredits(rules.sources, query, async url => {
-      const res = await proxyFetch(url.href, { headers: PLAYBACK_HEADERS, timeoutMs: 2500, publicOnly: true, signal })
+    const credits = await catalogueCredits(rules.sources, query, async (url, request) => {
+      const res = await proxyFetch(url.href, { headers: PLAYBACK_HEADERS, timeoutMs: 2500, publicOnly: true, signal: request })
       if (res.status < 200 || res.status >= 300) throw new RouteHttpError(res.status)
       return res.text
-    })
+    }, signal)
     checkRoutePool(pool)
     return credits
   }
@@ -580,7 +575,7 @@ export class MobilePlaybackService {
         if (timer) clearTimeout(timer)
         timer = undefined
         first = rank(got)
-        publish({ items: first, single, failed: false, totalEpisodes: meta?.totalEpisodes })
+        publish({ items: first, single, type: item.type, failed: false, totalEpisodes: meta?.totalEpisodes })
       }
       const schedulePublish = (delay: number) => {
         const target = performance.now() + delay
@@ -669,7 +664,7 @@ export class MobilePlaybackService {
         if (!pool.builtInEnabled && issues.length === pool.sources.length && issues.every(issue => issue === issues[0])) {
           catalogueError = new Error(issues[0])
         }
-        return { items: first?.length === items.length ? first : rank(items), single,
+        return { items: first?.length === items.length ? first : rank(items), single, type: item.type,
           failed: groups.some(group => group.failed) || Boolean(catalogueError), catalogueError, totalEpisodes: meta?.totalEpisodes }
       }).finally(() => { clearTimeout(timer); clearTimeout(updateTimer) })
       void complete.catch(() => {})
@@ -733,7 +728,7 @@ export class MobilePlaybackService {
     return available
   }
 
-  private catalogueAvailability({ items: candidates, single, totalEpisodes, complete }: Catalogue): Availability {
+  private catalogueAvailability({ items: candidates, single, type, totalEpisodes, complete }: Catalogue): Availability {
     if (single) return {}
     const ref = referenceCatalogue(candidates)
     if (!ref) return {}
@@ -747,11 +742,10 @@ export class MobilePlaybackService {
         ...(numbers.length < count ? { episodeNumbers: numbers } : {}),
       }
     }
-    return {
-      episodes: ref.episodes.length,
-      ...(hasDistinctTitles(ref) ? { episodeTitles: ref.episodes.map(e => e.title) } : {}),
-      episodeKeys: positionalKeys(ref),
-    }
+    const result: Availability = { episodes: ref.episodes.length, episodeKeys: positionalKeys(ref) }
+    if (hasDistinctTitles(ref)) result.episodeTitles = ref.episodes.map(e => e.title)
+    else if (type === 'variety') result.danmuTitles = ref.episodes.map(e => e.title)
+    return result
   }
 
   private optionsForEpisode({ items: candidates, single }: CatalogueResult, episode: number, episodeKey?: string, numbered = false): ResolvedOption[] {

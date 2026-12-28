@@ -48,6 +48,12 @@ class MetadataStore(
         return synchronized(lock) { entries.values.toList() }
     }
 
+    fun discard(record: Normalized) {
+        synchronized(lock) {
+            if (entries[record.item.id]?.item === record.item) entries.remove(record.item.id)
+        }
+    }
+
     fun setBackdrop(id: String, url: String) {
         synchronized(lock) {
             val current = entries[id] ?: return
@@ -63,11 +69,14 @@ class MetadataStore(
                 val existing = entries[value.item.id]
                 val prev = existing?.item
                 val cur = value.item
+                val type = if (existing?.kind == value.kind && cur.type.wire == value.kind) prev!!.type else cur.type
                 val mergedItem = cur.copy(
                     // A plain movie/tv card carries format, not evidence that a
                     // previously verified thematic category disappeared.
-                    type = if (existing?.kind == value.kind && cur.type.wire == value.kind) prev!!.type else cur.type,
+                    type = type,
                     genres = if (cur.genres.isNotEmpty()) cur.genres else prev?.genres ?: emptyList(),
+                    hideFromRecommendations = type != MediaType.ANIME && (cur.hideFromRecommendations || prev?.hideFromRecommendations == true),
+                    catalogueFallback = cur.catalogueFallback || prev?.catalogueFallback == true,
                     poster = cur.poster ?: prev?.poster,
                     backdrop = cur.backdrop ?: prev?.backdrop,
                     year = cur.year ?: prev?.year,
@@ -138,6 +147,8 @@ class MetadataStore(
                 "title" to it.title,
                 "type" to it.type.wire,
                 "genres" to it.genres,
+                "hideFromRecommendations" to it.hideFromRecommendations,
+                "catalogueFallback" to it.catalogueFallback,
                 "poster" to it.poster,
                 "backdrop" to it.backdrop,
                 "year" to it.year,
@@ -191,11 +202,16 @@ class MetadataStore(
                         "episodes_count" to rec["totalEpisodes"],
                         "tags" to rec["tags"],
                         "aka" to rec["aliases"],
-                    )
+                    ),
+                    allowCatalogue = true,
                 ) ?: continue
                 val updatedAt = (rec["updatedAt"] as? Number)?.toLong()?.takeIf { it > 0L } ?: continue
-                val storedType = MediaType.fromWire(it["type"] as? String)
-                val item = if (storedType != null) restored.item.copy(type = storedType) else restored.item
+                val storedType = MediaType.fromWire(it["type"] as? String) ?: restored.item.type
+                val item = restored.item.copy(
+                    type = storedType,
+                    hideFromRecommendations = storedType != MediaType.ANIME && (restored.item.hideFromRecommendations || it["hideFromRecommendations"] == true),
+                    catalogueFallback = kind == "tv" && it["catalogueFallback"] == true,
+                )
                 entries[item.id] = CatalogRecord(
                     item = item,
                     kind = restored.kind,

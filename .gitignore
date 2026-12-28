@@ -34,6 +34,7 @@ logs/
 **/*private_config*
 configs/customer_config.json
 configs/vm_config.json
+configs/test-devices.local.json
 
 # Tauri
 src-tauri/target

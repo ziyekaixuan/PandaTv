@@ -23,6 +23,8 @@ export const subjectId = (value: string) => {
   if (!/^\d{1,16}$/.test(id)) throw new DataError('INVALID_INPUT', 'Invalid Douban subject ID');
   return id;
 };
+export const isCatalogueId = (id: string) => /^vod-[a-f0-9]{24}$/.test(id);
+export const mediaKey = (id: string) => isCatalogueId(id) ? id : `db-${subjectId(id)}`;
 export const personId = (value: string) => {
   if (typeof value !== 'string' || !/^\d{1,16}$/.test(value)) throw new DataError('INVALID_INPUT', 'Invalid Douban person ID');
   return value;
@@ -47,12 +49,24 @@ export const portraitUrl = (value: unknown): string | null => {
 };
 
 const FORMAL_GENRES = new Set('剧情 喜剧 爱情 动作 科幻 悬疑 犯罪 惊悚 恐怖 冒险 奇幻 战争 历史 传记 音乐 歌舞 武侠 灾难 西部 家庭 运动 动画 纪录片 短片 儿童 同性 古装 真人秀 脱口秀 戏曲 舞台艺术 黑色电影 情色'.split(' '));
+// Match explicit genre labels only. Titles, plot summaries and people are free text.
+const SEARCH_ONLY_TAG = /(?:^|[\s,，、/|])(?:同性|[男女]?同性[恋戀]|男同|女同|百合|耽美|BL|GL)(?=$|[\s,，、/|])/i;
+const ANIME_TAG = /(?:^|[\s,，、/|])(?:动画|动漫)(?=$|[\s,，、/|])/;
+const searchOnlyTag = (tag: string) => SEARCH_ONLY_TAG.test(tag);
+const animeTag = (tag: string) => ANIME_TAG.test(tag);
+
+// A chart or a short card can identify animation only in its tags.
+export function hideFromRecommendations(genres: string[], tags: string[] = []) {
+  return (genres.some(searchOnlyTag) || tags.some(searchOnlyTag)) && !genres.some(animeTag) && !tags.some(animeTag);
+}
+
 export function subtitleParts(value: unknown): { year?: number; region?: string; genres: string[] } {
   const parts = (text(value) ?? '').split('/').map(x => x.trim());
   const year = /^\d{4}$/.test(parts[0] ?? '') ? Number(parts.shift()) : undefined;
   // Certain legacy cards lead with a literal movie/tv category instead of a year.
   if (['电影', '电视剧', '综艺', '动漫', '纪录片'].includes(parts[0] ?? '')) parts.shift();
-  return { ...(year ? { year } : {}), ...(parts[0] ? { region: parts[0] } : {}), genres: parts[1]?.split(/\s+/).filter(value => FORMAL_GENRES.has(value)) ?? [] };
+  const genres = parts[1]?.split(/\s+/).filter(value => FORMAL_GENRES.has(value) || value === '动漫' || searchOnlyTag(value)) ?? [];
+  return { ...(year ? { year } : {}), ...(parts[0] ? { region: parts[0] } : {}), genres };
 }
 
 export function mediaType(kind: DoubanKind, genres: string[], isShow?: boolean): MediaType {
@@ -62,7 +76,7 @@ export function mediaType(kind: DoubanKind, genres: string[], isShow?: boolean):
   return kind;
 }
 
-export function normalize(value: unknown, fallbackKind: DoubanKind = 'movie'): Normalized | null {
+export function normalize(value: unknown, fallbackKind: DoubanKind = 'movie', allowCatalogue = false): Normalized | null {
   const wrapper = row(value);
   const source = wrapper.target ? row(wrapper.target) : wrapper;
   if (wrapper.card && wrapper.card !== 'subject') return null;
@@ -70,7 +84,8 @@ export function normalize(value: unknown, fallbackKind: DoubanKind = 'movie'): N
   if (rawKind !== 'movie' && rawKind !== 'tv') return null;
   const id = text(source.id) ?? (typeof source.id === 'number' ? String(source.id) : undefined);
   const title = text(source.title);
-  if (!id || !/^\d{1,16}$/.test(id) || !title || title.length > 300) return null;
+  const local = allowCatalogue && rawKind === 'tv' && id && isCatalogueId(id);
+  if (!id || (!local && !/^\d{1,16}$/.test(id)) || !title || title.length > 300) return null;
   const subtitle = subtitleParts(source.card_subtitle);
   // A detail response lists at most three genres; its subtitle carries all of them. A work whose
   // fourth genre is 动画 or 纪录片 would otherwise change channel when its detail is opened.
@@ -94,7 +109,7 @@ export function normalize(value: unknown, fallbackKind: DoubanKind = 'movie'): N
     return name ? [{ name, ...(role ? { role } : {}) } satisfies Person] : [];
   });
   const item: MediaItem = {
-    id: `db-${id}`, title, type: mediaType(rawKind, genres, source.is_show === true), genres, poster,
+    id: local ? id : `db-${id}`, title, type: mediaType(rawKind, genres, source.is_show === true), genres, poster,
     backdrop: list(source.photos).map(imageUrl).find(Boolean) ?? null,
     ...(year ? { year } : {}), ...(region ? { region } : {}),
     ...(score && score <= 10 ? { score } : {}),
@@ -107,6 +122,7 @@ export function normalize(value: unknown, fallbackKind: DoubanKind = 'movie'): N
   // episodes/status/episodeTitles refer to playable content in the design contract.
   // Never copy Douban's nominal count or vendor availability into these fields.
   const tags = list(source.tags).flatMap(value => typeof value === 'string' ? [value] : (text(row(value).name)?.split(/\s+/) ?? []));
+  if (item.type !== 'anime' && hideFromRecommendations(genres, tags)) item.hideFromRecommendations = true;
   const aliases = strings(source.aka).filter(value => value.length <= 120).slice(0, 30);
   return { item, kind: rawKind, ...(totalEpisodes && Number.isInteger(totalEpisodes) ? { totalEpisodes } : {}), ...(tags.length ? { tags } : {}), ...(aliases.length ? { aliases } : {}) };
 }

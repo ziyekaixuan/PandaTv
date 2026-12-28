@@ -116,6 +116,10 @@ final class WebShellViewController: UIViewController, WKNavigationDelegate, WKUI
 
   private func handleNativeAction(_ event: NativeActionEvent) {
     switch event.name {
+    case "history-transfer":
+      if let id = event.payload["id"] as? String, UUID(uuidString: id) != nil {
+        webView?.evaluateJavaScript("window.__pandaHistory && window.__pandaHistory('\(id)')")
+      }
     case "fullscreen":
       setFullscreen((event.payload["enabled"] as? Bool) ?? false)
 

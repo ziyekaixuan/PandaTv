@@ -957,6 +957,8 @@ internal class TvBoxSpiderRuntime(
                         playUrl = row["vod_play_url"]?.toString()?.trim().orEmpty(),
                         tag = row["vod_tag"]?.toString()?.trim().orEmpty(),
                         siteKey = siteKey,
+                        doubanId = row["vod_douban_id"]?.toString()?.trim().orEmpty(),
+                        vodClass = row["vod_class"]?.toString()?.trim().orEmpty(),
                     )
                 )
             }

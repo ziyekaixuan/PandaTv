@@ -29,6 +29,7 @@ import androidx.recyclerview.widget.RecyclerView
 import app.panda.tv.model.Copy
 import app.panda.tv.model.LiveRenderMode
 import app.panda.tv.model.Rules
+import app.panda.tv.tvbox.CctvChannels
 import app.panda.tv.tvbox.LiveChannel
 import app.panda.tv.tvbox.LiveGuide
 import app.panda.tv.tvbox.LiveProgramme
@@ -45,6 +46,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val LIVE_STARTUP_TIMEOUT_MS = 15_000L
+
+internal fun liveSubtitle(channel: LiveChannel, lineIndex: Int, sourceId: String?, size: VideoSize? = null): String {
+    val line = channel.lines.getOrNull(lineIndex) ?: return ""
+    // Imported labels can identify a provider. Only replace bundled quality hints with decoded dimensions.
+    val bundled = sourceId == CctvChannels.ID
+    val quality = if (bundled && size != null && size.width > 0 && size.height > 0) {
+        "${size.width} × ${size.height}"
+    } else line.label
+    return listOfNotNull(
+        channel.group.takeIf { it.isNotBlank() && !bundled },
+        quality.takeIf { it.isNotBlank() },
+        if (channel.lines.size > 1) "${Copy.Live.LINE} ${lineIndex + 1}/${channel.lines.size}" else null,
+    ).joinToString("  ·  ")
+}
 
 /**
  * Full-screen live television player with D-pad channel zapping, multi-line failover,
@@ -440,12 +455,14 @@ class LivePlayerScreen(
         player.addListener(object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 picture.update(videoSize)
+                if (sourceStarted && isActiveLine(player)) updateLiveSubtitle(videoSize)
             }
 
             override fun onRenderedFirstFrame() {
                 if (!isActiveLine(player)) return
                 currentChannel()?.let { nav.app.tvBox.rememberChannel(it.id) }
                 sourceStarted = true
+                updateLiveSubtitle(player.videoSize)
                 videoShutter.visibility = View.GONE
                 centerSpinner.visibility = View.GONE
                 showOverlay()
@@ -596,6 +613,12 @@ class LivePlayerScreen(
         }).also { it.show() }
     }
 
+    private fun updateLiveSubtitle(size: VideoSize? = null) {
+        if (replay != null) return
+        val channel = currentChannel() ?: return
+        subtitleTv.text = liveSubtitle(channel, lineIndex, sourceId, size)
+    }
+
     private fun startLine(player: ExoPlayer) {
         val channel = currentChannel() ?: return
         val lines = if (replay != null) replayLines else channel.lines
@@ -616,10 +639,7 @@ class LivePlayerScreen(
                 lineIndex = (lineIndex + 1) % lines.size
                 continue
             }
-            if (replay == null) subtitleTv.text = listOfNotNull(
-                channel.group.takeIf { it.isNotBlank() }, line.label.takeIf { it.isNotBlank() },
-                if (lines.size > 1) "${Copy.Live.LINE} ${lineIndex + 1}/${lines.size}" else null,
-            ).joinToString("  ·  ")
+            updateLiveSubtitle()
             activeMediaId = mediaId
             if (replay != null) player.setMediaSource(source, resumeReplayMs) else player.setMediaSource(source)
             player.prepare()
@@ -825,17 +845,14 @@ class LivePlayerScreen(
         filterDrawer(drawerGroup?.takeIf { currentChannel()?.group == it })
         drawerScrim.visibility = View.VISIBLE
         drawerPanel.visibility = View.VISIBLE
-        drawerPanel.animate().cancel()
-        val motion = TvMotion.enabled(ctx)
-        drawerPanel.alpha = if (motion) 0.9f else 1f
-        drawerPanel.translationX = if (motion) -Theme.dp(ctx, 18).toFloat() else 0f
-        if (motion) drawerPanel.animate().alpha(1f).translationX(0f).setDuration(120L).setInterpolator(Theme.decelerate).start()
+        Theme.revealPanel(drawerPanel, -16)
         drawerGrid.requestFocus()
     }
 
     private fun closeDrawer() {
         if (!drawerOpen) return
         drawerOpen = false
+        drawerPanel.animate().cancel()
         drawerScrim.visibility = View.GONE
         drawerPanel.visibility = View.GONE
         drawerPanel.alpha = 1f
@@ -851,14 +868,17 @@ class LivePlayerScreen(
     }
 
     private fun setOverlayVisible(value: Boolean) {
+        val entering = value && !overlayVisible
         overlayVisible = value
         val vis = if (value) View.VISIBLE else View.GONE
         topShade.visibility = vis
         bottomShade.visibility = vis
         if (value) {
             updateRail()
-            Theme.reveal(topShade, -Theme.dp(ctx, 4))
-            Theme.reveal(bottomShade, Theme.dp(ctx, 4))
+            if (entering) {
+                Theme.reveal(topShade, -Theme.dp(ctx, 4))
+                Theme.reveal(bottomShade, Theme.dp(ctx, 4))
+            }
             scheduleIdleHide()
         } else {
             idleJob?.cancel()

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { fmt, t } from '../contract/copy'
 import { EPISODE_RANGE_SIZE } from '../contract/constants'
 import { episodeCountText, rangeOf } from '../contract/rules'
@@ -71,7 +71,7 @@ function EpisodeStrip({ item, current, onSelect }: EpisodeProps) {
   </div>
 }
 
-export function EpisodePreview({ item, current, onSelect, tablet, trigger, onOpen }: EpisodeProps & {
+export const EpisodePreview = memo(function EpisodePreview({ item, current, onSelect, tablet, trigger, onOpen }: EpisodeProps & {
   tablet: boolean; trigger: RefObject<HTMLButtonElement | null>; onOpen(): void
 }) {
   const [from, setFrom] = useState<number>()
@@ -97,7 +97,7 @@ export function EpisodePreview({ item, current, onSelect, tablet, trigger, onOpe
       </div>
     </div> : <EpisodeStrip item={item} current={current} onSelect={onSelect} />}
   </section>
-}
+})
 
 function EpisodeJump({ item, onSelect, onClose }: Pick<EpisodeProps, 'item' | 'onSelect'> & { onClose(): void }) {
   const [value, setValue] = useState('')

@@ -120,6 +120,17 @@ class ChannelScreen(ctx: Context, nav: Navigator, val type: MediaType, restoredP
         } else reload()
     }
 
+    override fun onShown() {
+        if (!initialLoaded || loading || items.isEmpty()) return
+        val visible = nav.app.douban.recommendedItems(items)
+        if (visible.size == items.size) return
+        items.clear()
+        items.addAll(visible)
+        if (items.isNotEmpty()) gridAdapter.notifyDataSetChanged()
+        else if (nextCursor != null) reload()
+        else showItems()
+    }
+
     fun savePageState(): ChannelPageState {
         val saved = ChannelPageState(
             query = query,
@@ -190,14 +201,17 @@ class ChannelScreen(ctx: Context, nav: Navigator, val type: MediaType, restoredP
     private fun setHeaderVisible(visible: Boolean) {
         if (visible == (headerWrap.visibility == View.VISIBLE)) return
         val height = headerWrap.height.toFloat()
+        val offset = contentBox.translationY
         headerWrap.visibility = if (visible) View.VISIBLE else View.GONE
         // Remeasure only once per transition. The grid keeps its selected column
         // and scroll offset while the compositor moves the viewport edge.
         contentBox.animate().cancel()
         contentBox.translationY = 0f
         if (height > 0 && page.isShown && TvMotion.enabled(ctx)) {
-            contentBox.translationY = if (visible) -height else height
-            contentBox.animate().translationY(0f).setDuration(155).setInterpolator(Theme.decelerate).start()
+            // Reverse from the current visual position when a key repeat crosses
+            // the threshold again before the previous move has finished.
+            contentBox.translationY = offset + if (visible) -height else height
+            contentBox.animate().translationY(0f).setDuration(170).setInterpolator(Theme.settle).start()
             if (visible) Theme.reveal(headerWrap, -Theme.dp(ctx, 6))
         }
     }

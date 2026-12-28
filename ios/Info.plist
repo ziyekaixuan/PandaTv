@@ -23,7 +23,9 @@
   <array>
     <string>audio</string>
   </array>
-  <key>NSLocalNetworkUsageDescription</key><string>允许 Panda 将当前视频投放到同一网络中的 AirPlay 设备。</string>
+  <key>NSLocalNetworkUsageDescription</key><string>允许 Panda 在同一网络发现已开启同步的设备、同步观看记录和使用 AirPlay 投屏。</string>
+  <key>NSBonjourServices</key>
+  <array><string>_panda-watch._tcp</string></array>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsArbitraryLoadsInWebContent</key><true/>

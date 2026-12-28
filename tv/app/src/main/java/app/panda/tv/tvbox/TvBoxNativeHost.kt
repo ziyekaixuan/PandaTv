@@ -303,6 +303,8 @@ internal class TvBoxNativeHost(
 
     private fun vod(value: TvBoxVod): Map<String, Any?> = mapOf("vod_id" to value.id, "vod_name" to value.name,
         "vod_pic" to value.pic, "vod_year" to value.year, "vod_area" to value.area, "type_name" to value.typeName,
+        "vod_douban_id" to value.doubanId.ifBlank { null }, "vod_class" to value.vodClass.ifBlank { null },
+        "vod_tag" to value.tag.ifBlank { null },
         "vod_remarks" to value.remarks, "vod_play_from" to value.playFrom, "vod_play_url" to value.playUrl)
 
     fun proxy(params: Map<String, String>): Array<Any>? = runtime.handleProxy(params)

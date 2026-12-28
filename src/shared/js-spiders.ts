@@ -22,6 +22,24 @@ const evaluate = async (context: QuickJSContext, code: string, filename?: string
   isAsyncContext(context) ? context.evalCodeAsync(code, filename, options) : context.evalCode(code, filename, options)
 const PRELUDE = `
 globalThis.window = globalThis; globalThis.global = globalThis;
+globalThis.crypto = { getRandomValues: value => { const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  bytes.set(JSON.parse(__pandaRandom(bytes.length))); return value; } };
+// Copy and compile the bundled library inside this VM only on first use.
+((source, compile) => {
+  delete globalThis.__pandaCryptoSource;
+  Object.defineProperty(globalThis, 'CryptoJS', {
+    configurable: true, enumerable: true,
+    get() {
+      const module = { exports: {} };
+      compile('module', 'exports', source())(module, module.exports);
+      globalThis.CryptoJS = module.exports;
+      return module.exports;
+    },
+    set(value) {
+      Object.defineProperty(globalThis, 'CryptoJS', { value, writable: true, configurable: true, enumerable: true });
+    },
+  });
+})(__pandaCryptoSource, Function);
 globalThis.console = { log() {}, warn() {}, error() {} }; globalThis.log = console.log;
 globalThis.local = { get: (key, name) => __pandaLocal('get', key + ':' + name, ''),
   set: (key, name, value) => __pandaLocal('set', key + ':' + name, String(value)),
@@ -180,6 +198,7 @@ export class JsSpiders implements LocalSpiders {
     this.values.set(source.key, properties)
     const assign = (name: string, handle: QuickJSHandle) => handle.consume(value => context.setProp(context.global, name, value))
     assign('__pandaApi', context.newString(api))
+    assign('__pandaCryptoSource', context.newFunction('cryptoSource', () => context.newString(TVBOX_CRYPTO_SOURCE)))
     assign('__pandaUrl', context.newFunction('url', (base, path) => context.newString(routeUrl(context.getString(path), context.getString(base)).href)))
     assign('__pandaDom', context.newFunction('dom', (html, selector, op, attribute) => context.newString(
       tvBoxDom(context.getString(html), context.getString(selector), context.getString(op), context.getString(attribute)))))
@@ -263,9 +282,7 @@ export class JsSpiders implements LocalSpiders {
       context.runtime.setModuleLoader(async name => knownScript(name) ?? cacheScript(name, await readForCall(routeUrl(name))), normalize)
     }
     try {
-      context.unwrapResult(await evaluate(context, `globalThis.window = globalThis; globalThis.global = globalThis;
-        globalThis.crypto = { getRandomValues: value => { const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-          bytes.set(JSON.parse(__pandaRandom(bytes.length))); return value; } };\n` + TVBOX_CRYPTO_SOURCE + '\n' + PRELUDE)).dispose()
+      context.unwrapResult(await evaluate(context, PRELUDE)).dispose()
       return instance
     }
     catch (error) { context.dispose(); throw error }

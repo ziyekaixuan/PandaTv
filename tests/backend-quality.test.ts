@@ -1,13 +1,146 @@
 import { expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { DoubanHttp, DataError } from '../src/main/data/http'
 import { DoubanDataSource } from '../src/main/data/douban'
+import { mergeRecord, restoreRecord } from '../src/main/data/catalog'
+import { normalize } from '../src/main/data/normalize'
 import { WorkLimiter, isPublicAddress, validatePublicUrl } from '../src/main/playback/network'
 import { filterPlaylist } from '../src/main/playback/filter'
 import { loadSourceRules } from '../scripts/local-source-rules'
 import { initialQuery, suggestedSubjectIds, titleSearchScore, TitleSearchIndex, type InitialsDictionary } from '../src/shared/title-search'
 
 const endpoint = 'https://m.douban.com/rexxar/api/v2/movie/41'
+
+it('retains explicit genre tags across sparse updates and old metadata, independently of the adult filter', () => {
+  const card = { id: '42', type: 'tv', title: '百合', intro: '同性', actors: [{ name: '百合' }], tags: ['GLASS', '百合花'] }
+  const plain = normalize(card)!
+  expect(plain.item.hideFromRecommendations).toBeFalsy()
+  for (const extra of [{ genres: ['同性'] }, { tags: [{ name: '剧情 BL' }] }, { tags: ['gl'] },
+    { card_subtitle: '2026 / 日本 / 爱情 百合 / 演员' }, { tags: ['剧情,耽美'] }]) {
+    const tagged = normalize({ ...card, ...extra })!
+    expect(tagged.item.hideFromRecommendations).toBe(true)
+    const latest = mergeRecord(mergeRecord(undefined, tagged), plain)
+    expect(restoreRecord(latest)?.item.hideFromRecommendations).toBe(true)
+  }
+  expect(restoreRecord({ ...plain, updatedAt: 1, tags: ['同性'] })?.item.hideFromRecommendations).toBe(true)
+  expect(normalize({ ...card, genres: ['情色', '同性'] })).toBeNull()
+})
+
+it('keeps anime filters and their results after sparse updates and cache reloads', async () => {
+  const card = { id: '45', title: '动画作品', type: 'tv', genres: ['动画', '同性'], tags: ['百合', '耽美'] }
+  for (const tags of [['动漫', '百合'], [{ name: '动画 BL' }], ['动漫,同性']]) {
+    const sparse = normalize({ ...card, genres: [], tags })!
+    expect(sparse.item.hideFromRecommendations).toBeFalsy()
+    expect(restoreRecord({ ...sparse, updatedAt: 1 })?.item.hideFromRecommendations).toBeFalsy()
+  }
+  const source = new DoubanDataSource({ imageUrl: url => url, fetch: async () => Response.json({ items: [card] }) })
+  const filters = await source.filters('anime')
+  for (const genre of ['百合', '耽美']) {
+    expect(filters.genres).toContain(genre)
+    expect((await source.channel('anime', { sort: 'hot', genre })).items).toMatchObject([{ id: 'db-45' }])
+  }
+  const latest = mergeRecord(mergeRecord(undefined, normalize(card)!), normalize({ ...card, genres: [] })!)
+  expect(latest.item.hideFromRecommendations).toBeFalsy()
+  expect(restoreRecord({ ...latest, item: { ...latest.item, hideFromRecommendations: true } })?.item.hideFromRecommendations).toBeFalsy()
+})
+
+it('keeps tagged titles searchable while excluding them from home, charts, related and subsequent pages', async () => {
+  const marked = { id: '42', type: 'tv', title: '在途', genres: ['剧情', '同性'], cover_url: 'https://img1.doubanio.com/42.jpg' }
+  const normal = { ...marked, id: '43', title: '对照', genres: ['剧情'] }
+  const calls: string[] = []
+  const source = new DoubanDataSource({ imageUrl: url => url, fetch: async input => {
+    const url = new URL(String(input))
+    calls.push(url.pathname)
+    if (url.pathname.endsWith('/search/movie')) return Response.json({ items: [marked] })
+    if (url.pathname.endsWith('/tv/42')) return Response.json({ ...marked, genres: [] })
+    if (url.pathname.endsWith('/recommendations')) return Response.json([{ ...marked, genres: [] }, { ...normal, id: '44' }])
+    if (url.pathname.includes('/subject_collection/')) return Response.json({ subject_collection_items: [marked, normal] })
+    if (url.pathname.endsWith('/tv/recommend') && url.searchParams.get('tags') === '电视剧') {
+      const items = url.searchParams.get('start') === '0'
+        ? Array.from({ length: 30 }, (_, index) => ({ ...marked, id: String(index + 100), title: `其他剧集${index}` }))
+        : [marked, normal]
+      return Response.json({ count: 30, total: 32, items })
+    }
+    return Response.json({ items: [], photos: [] })
+  } })
+  const first = await source.channel('tv', { sort: 'hot' })
+  expect(first.items).toEqual([])
+  expect(first.next).toBeTruthy()
+  expect(calls).toHaveLength(1)
+  const second = await source.channel('tv', { sort: 'hot' }, first.next!)
+  expect(second.items.map(item => item.id)).toEqual(['db-43'])
+  expect(second.next).toBeNull()
+  expect(calls).toHaveLength(2)
+  await source.home()
+  await vi.waitFor(async () => expect((await source.home()).shelves.some(row => row.id === 'rank')).toBe(true))
+  const feed = await source.home()
+  expect(feed.hero.map(item => item.id)).toContain('db-43')
+  expect(JSON.stringify(feed)).not.toContain('在途')
+  expect(calls.some(path => path.includes('/42/'))).toBe(false)
+  expect((await source.search('在途')).map(item => item.id)).toEqual(['db-42'])
+  expect(await source.subject('db-42')).toMatchObject({ title: '在途', hideFromRecommendations: true })
+  expect((await source.related('db-43')).map(item => item.id)).toEqual(['db-44'])
+  expect((await source.byIds(['db-42']))[0]?.title).toBe('在途')
+})
+
+it('uses only the genre column on hot charts and accepts a fully filtered board', async () => {
+  const board = (title: string, genres: string) => ({ title, desc: ['中国大陆 | ' + genres, '主演 | 百合'],
+    Sa: 'fyb_teleplay', hotScore: { value: 100, desc: '热搜指数' } })
+  for (const includeControl of [true, false]) {
+    const rows = [board('在途', '剧情,同性')]
+    if (includeControl) rows.push(board('百合', '剧情'), board('动画作品', '动漫,百合'))
+    const data = { cards: [{ component: 'tabImgInfoList', content: [{ content: rows }] }] }
+    const source = new DoubanDataSource({ imageUrl: url => url, fetch: async () => Response.json({ success: true, data }) })
+    expect(await source.hotSearches()).toEqual(includeControl ? ['百合', '动画作品'] : [])
+  }
+})
+
+it('accepts a fully filtered fallback chart without reading another fallback', async () => {
+  const calls: string[] = []
+  const source = new DoubanDataSource({ imageUrl: url => url, fetch: async input => {
+    const path = new URL(String(input)).pathname
+    calls.push(path)
+    if (path.endsWith('/recommend')) return new Response('{}', { status: 503 })
+    return Response.json({ subject_collection_items: [{ id: '42', type: 'movie', title: '在途', tags: ['同性'] }] })
+  } })
+  expect(await source.channel('movie', { sort: 'hot' })).toEqual({ items: [], next: null })
+  expect(calls.filter(path => path.includes('/subject_collection/'))).toEqual(['/rexxar/api/v2/subject_collection/movie_hot_gaia/items'])
+})
+
+it('filters old home and fallback channel snapshots after learning a genre from detail', async () => {
+  await mkdir('.tmp', { recursive: true })
+  const dir = await mkdtemp(join('.tmp', 'recommendations-cache-'))
+  const snapshot = { at: Date.now(), version: 1 }
+  const card = { id: '42', type: 'tv', title: '在途', cover_url: 'https://img1.doubanio.com/42.jpg' }
+  const records = [card, { ...card, id: '43', title: '对照' }].map(value => ({ ...normalize(value), updatedAt: snapshot.at }))
+  const ids = ['db-42', 'db-43']
+  const shelves = Object.fromEntries(['tv', 'movies', 'variety', 'anime', 'doc', 'tvRank', 'movieRank', 'animeRank'].map(name => [name, []]))
+  await Promise.all([
+    writeFile(join(dir, 'metadata-v1.json'), JSON.stringify({ ...snapshot, records })),
+    writeFile(join(dir, 'home-v1.json'), JSON.stringify({ ...snapshot, lists: { ...shelves, tv: ids } })),
+    writeFile(join(dir, 'channels-v1.json'), JSON.stringify({ ...snapshot, channels: { 'tv:hot': { ...snapshot, ids } } })),
+  ])
+  const data = new DoubanDataSource({ cacheDir: dir, imageUrl: url => url, onWarning: () => {}, fetch: async input => {
+    const path = new URL(String(input)).pathname
+    if (path.endsWith('/tv/42')) return Response.json({ ...card, tags: ['BL'] })
+    return new Response('{}', { status: path.endsWith('/recommend') ? 503 : 404 })
+  } })
+  try {
+    expect((await data.home()).hero.map(item => item.id)).toEqual(ids)
+    expect(await data.subject('db-42')).toMatchObject({ hideFromRecommendations: true })
+    expect((await data.home()).hero.map(item => item.id)).toEqual(['db-43'])
+    expect((await data.channel('tv', { sort: 'hot' })).items.map(item => item.id)).toEqual(['db-43'])
+    await data.flush()
+    const restored = new DoubanDataSource({ cacheDir: dir, imageUrl: url => url, fetch: vi.fn() })
+    expect((await restored.home()).hero.map(item => item.id)).toEqual(['db-43'])
+  } finally {
+    await data.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 it('keeps verified hot searches when one chart is down and reports a total outage', async () => {
   const source = new DoubanDataSource({ imageUrl: url => url, fetch: async input => {
     if (String(input).endsWith('tab=movie')) return new Response('{}', { status: 404 })
